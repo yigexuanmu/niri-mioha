@@ -117,6 +117,9 @@
             # `add_renderer()` but whose names don't contain "egl", so the filter
             # above doesn't catch them. They fail in the sandbox for the same reason.
             "--skip=::closing_window"
+            # pick-color + magnifier test also builds a headless EGL renderer,
+            # which cannot be created inside the Nix sandbox.
+            "--skip=::pick_color"
           ];
 
           postInstall =
