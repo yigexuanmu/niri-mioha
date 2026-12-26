@@ -114,13 +114,16 @@ Mod+M hotkey-overlay-title="开关光标特效" repeat=false { toggle-cursor-eff
 
 ### 2. shorin-niri 网格预览的开关快捷键
 
-配置项：
+`default-mod-action` 这个设置项已移除：单独点一下 Mod 不再是内置行为，改由普通按键绑定驱动。
+默认配置里随附的是一条 release 绑定：
 
 ```kdl
-Mod repeat=false { toggle-grid-overview; }
+Mod {
+    release { toggle-grid-overview; }
+}
 ```
 
-`default-mod-action` 这个设置项已移除。
+删掉它就彻底关闭这个入口，也可以换成任意别的按键。
 
 ## 构建与使用
 

@@ -21,6 +21,30 @@ pub struct Satellite {
     to_main: Sender<ToMain>,
 }
 
+/// Which apps a satellite is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The user's X11 apps.
+    Main,
+    /// X11 apps launched for the agent.
+    ///
+    /// An X server has one pointer and one keyboard focus, no matter how many Wayland seats there
+    /// are, so apps for the agent need their own. This satellite connects to the agent's Wayland
+    /// socket, where it sees only the agent seat.
+    #[cfg(feature = "agent")]
+    Agent,
+}
+
+impl Kind {
+    fn satellite(self, state: &mut State) -> &mut Option<Satellite> {
+        match self {
+            Kind::Main => &mut state.niri.satellite,
+            #[cfg(feature = "agent")]
+            Kind::Agent => &mut state.niri.agent_satellite,
+        }
+    }
+}
+
 enum ToMain {
     SetupWatch,
 }
@@ -32,7 +56,17 @@ impl Satellite {
 }
 
 pub fn setup(state: &mut State) {
-    if state.niri.satellite.is_some() {
+    let main = state.niri.satellite.is_none();
+    #[cfg(feature = "agent")]
+    let agent = state.niri.agent_satellite.is_none()
+        && state
+            .niri
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.socket_name().is_some());
+    #[cfg(not(feature = "agent"))]
+    let agent = false;
+    if !main && !agent {
         return;
     }
 
@@ -47,6 +81,17 @@ pub fn setup(state: &mut State) {
     }
     drop(config);
 
+    // The main one goes first, so that it gets the lower display number.
+    if main {
+        setup_kind(state, Kind::Main);
+    }
+    #[cfg(feature = "agent")]
+    if agent {
+        setup_kind(state, Kind::Agent);
+    }
+}
+
+fn setup_kind(state: &mut State, kind: Kind) {
     let x11 = match super::setup_connection() {
         Ok(x11) => x11,
         Err(err) => {
@@ -60,20 +105,20 @@ pub fn setup(state: &mut State) {
     event_loop
         .insert_source(rx, move |event, _, state| match event {
             calloop::channel::Event::Msg(msg) => match msg {
-                ToMain::SetupWatch => setup_watch(state),
+                ToMain::SetupWatch => setup_watch(state, kind),
             },
             calloop::channel::Event::Closed => (),
         })
         .unwrap();
 
-    state.niri.satellite = Some(Satellite {
+    *kind.satellite(state) = Some(Satellite {
         x11,
         abstract_token: None,
         unix_token: None,
         to_main,
     });
 
-    setup_watch(state);
+    setup_watch(state, kind);
 }
 
 fn test_ondemand(path: &str) -> bool {
@@ -147,12 +192,11 @@ fn clear_out_pending_connections(fd: OwnedFd) -> OwnedFd {
     OwnedFd::from(listener)
 }
 
-fn setup_watch(state: &mut State) {
-    let Some(satellite) = state.niri.satellite.as_mut() else {
+fn setup_watch(state: &mut State, kind: Kind) {
+    let event_loop = state.niri.event_loop.clone();
+    let Some(satellite) = kind.satellite(state) else {
         return;
     };
-
-    let event_loop = &state.niri.event_loop;
 
     if let Some(token) = satellite.abstract_token.take() {
         error!("abstract_token must be None in setup_watch()");
@@ -169,17 +213,19 @@ fn setup_watch(state: &mut State) {
         let source = Generic::new(fd, Interest::READ, Mode::Level);
         let token = event_loop
             .insert_source(source, move |_, _, state| {
-                if let Some(satellite) = &mut state.niri.satellite {
+                let event_loop = state.niri.event_loop.clone();
+                let path = state.niri.config.borrow().xwayland_satellite.path.clone();
+                let env = wayland_display(state, kind);
+                if let Some(satellite) = kind.satellite(state) {
                     // Remove the other source.
                     if let Some(token) = satellite.unix_token.take() {
-                        state.niri.event_loop.remove(token);
+                        event_loop.remove(token);
                     }
                     // Clear this source.
                     satellite.abstract_token = None;
 
                     debug!("connection to X11 abstract socket; spawning xwayland-satellite");
-                    let path = state.niri.config.borrow().xwayland_satellite.path.clone();
-                    spawn(path, satellite);
+                    spawn(path, satellite, env);
                 }
                 Ok(PostAction::Remove)
             })
@@ -192,17 +238,19 @@ fn setup_watch(state: &mut State) {
     let source = Generic::new(fd, Interest::READ, Mode::Level);
     let token = event_loop
         .insert_source(source, move |_, _, state| {
-            if let Some(satellite) = &mut state.niri.satellite {
+            let event_loop = state.niri.event_loop.clone();
+            let path = state.niri.config.borrow().xwayland_satellite.path.clone();
+            let env = wayland_display(state, kind);
+            if let Some(satellite) = kind.satellite(state) {
                 // Remove the other source.
                 if let Some(token) = satellite.abstract_token.take() {
-                    state.niri.event_loop.remove(token);
+                    event_loop.remove(token);
                 }
                 // Clear this source.
                 satellite.unix_token = None;
 
                 debug!("connection to X11 unix socket; spawning xwayland-satellite");
-                let path = state.niri.config.borrow().xwayland_satellite.path.clone();
-                spawn(path, satellite);
+                spawn(path, satellite, env);
             }
             Ok(PostAction::Remove)
         })
@@ -210,7 +258,22 @@ fn setup_watch(state: &mut State) {
     satellite.unix_token = Some(token);
 }
 
-fn spawn(path: String, xwl: &Satellite) {
+/// The Wayland display that a satellite should connect to, if not niri's main one.
+fn wayland_display(state: &State, kind: Kind) -> Option<String> {
+    #[cfg(not(feature = "agent"))]
+    let _ = state;
+    match kind {
+        Kind::Main => None,
+        #[cfg(feature = "agent")]
+        Kind::Agent => state
+            .niri
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.socket_name().map(str::to_owned)),
+    }
+}
+
+fn spawn(path: String, xwl: &Satellite, wayland_display: Option<String>) {
     let _span = tracy_client::span!("satellite::spawn");
 
     let abstract_fd = xwl
@@ -234,6 +297,9 @@ fn spawn(path: String, xwl: &Satellite) {
 
     let mut process = Command::new(&path);
     process.arg(&xwl.x11.display_name).env_remove("DISPLAY");
+    if let Some(wayland_display) = wayland_display {
+        process.env("WAYLAND_DISPLAY", wayland_display);
+    }
 
     // We don't want it spamming the niri output.
     process

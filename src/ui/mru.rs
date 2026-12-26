@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::ensure;
 use niri_config::{
-    Action, Bind, Color, Config, CornerRadius, GradientInterpolation, Key, Modifiers, MruDirection,
-    MruFilter, MruScope, Trigger,
+    Action, Bind, BoundAction, Color, Config, CornerRadius, GradientInterpolation, Key, Modifiers,
+    MruDirection, MruFilter, MruScope, Trigger,
 };
 use pango::FontDescription;
 use pangocairo::cairo::{self, ImageSurface};
@@ -224,6 +224,11 @@ struct Thumbnail {
     config: niri_config::MruPreviews,
     open_animation: Option<Animation>,
     move_animation: Option<MoveAnimation>,
+    /// Whether the window closed while the UI was fading out.
+    ///
+    /// The thumbnail isn't drawn any more then, but it keeps its place in the list: the others and
+    /// the selection don't change while they fade out.
+    window_closed: bool,
     title_texture: RefCell<TitleTexture>,
     background: RefCell<FocusRing>,
     border: RefCell<FocusRing>,
@@ -256,6 +261,7 @@ impl Thumbnail {
             config,
             open_animation: None,
             move_animation: None,
+            window_closed: false,
             title_texture: Default::default(),
             background: RefCell::new(background),
             border: RefCell::new(border),
@@ -335,7 +341,6 @@ impl Thumbnail {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render<R: NiriRenderer>(
         &self,
         mut ctx: RenderCtx<R>,
@@ -468,6 +473,9 @@ impl Thumbnail {
         // Hide title for blocked-out windows, but only after computing the title size. This way,
         // the background and the border won't have to oscillate in size between normal and
         // screencast renders, causing excessive damage.
+        //
+        // If the window is hidden (kind="hide"), it still makes sense to show its slot in the MRU,
+        // otherwise there would be a weird gap.
         let should_block_out = ctx.target.should_block_out(mapped.rules().block_out_from);
         let title_texture = title_texture.filter(|_| !should_block_out);
 
@@ -1082,8 +1090,15 @@ impl WindowMruUi {
     }
 
     pub fn remove_window(&mut self, id: MappedId) {
-        let UiState::Open(inner) = &mut self.state else {
-            return;
+        let inner = match &mut self.state {
+            UiState::Open(inner) => inner,
+            UiState::Closing { inner, .. } => {
+                if let Some(idx) = inner.wmru.idx_of(id) {
+                    inner.wmru.thumbnails[idx].window_closed = true;
+                }
+                return;
+            }
+            UiState::Closed { .. } => return,
         };
 
         let Some(_thumbnail) = inner.remove_window(id) else {
@@ -1541,6 +1556,10 @@ impl Inner {
         let view_pos = round(self.view_pos.current());
 
         self.thumbnails().filter_map(move |(thumbnail, mut geo)| {
+            if thumbnail.window_closed {
+                return None;
+            }
+
             geo.loc.x -= view_pos;
             geo.loc.x += round(thumbnail.render_offset());
 
@@ -1583,14 +1602,14 @@ impl Inner {
 
         let current_id = self.wmru.current_id;
 
-        let bob_y = baba_is_float_offset(self.clock.now(), output_size.h);
+        let bob_y = baba_is_float_offset(self.clock.now_unadjusted(), output_size.h);
         let bob_y = round_logical_in_physical(scale, bob_y);
 
         let config = self.config.borrow();
 
         for (thumbnail, geo) in self.thumbnails_in_view_render() {
             let id = thumbnail.id;
-            let Some((_, mapped)) = niri.layout.windows().find(|(_, m)| m.id() == id) else {
+            let Some((mapped, _)) = niri.find_mapped_output_by_id(id) else {
                 error!("window in the MRU must be present in the layout");
                 continue;
             };
@@ -1836,8 +1855,9 @@ fn make_preset_opened_binds() -> Vec<Bind> {
                 // The modifier is filled dynamically.
                 modifiers: Modifiers::empty(),
             },
-            action,
+            action: BoundAction::Press(action),
             repeat: true,
+            pass_through: None,
             cooldown: None,
             allow_when_locked: false,
             allow_inhibiting: false,
@@ -1884,7 +1904,19 @@ fn make_dynamic_opened_binds(config: &Config) -> Vec<Bind> {
     let mut binds: HashMap<Trigger, Vec<Bind>> = HashMap::new();
 
     for bind in &config.binds.0 {
-        let action = match &bind.action {
+        let Some(press_action) = bind.press_action() else {
+            continue;
+        };
+
+        // The idea with dynamic binds is that their modifiers are ignored
+        // (set to whatever the user is currently holding). This idea does not
+        // make sense with order-independent generic-modifier-only binds.
+        // Effectively, they would trigger on every key press.
+        if bind.key.trigger.is_generic_modifier() {
+            continue;
+        }
+
+        let action = match press_action {
             Action::FocusColumnRight
             | Action::FocusColumnRightOrFirst
             | Action::FocusColumnOrMonitorRight
@@ -1904,12 +1936,12 @@ fn make_dynamic_opened_binds(config: &Config) -> Vec<Bind> {
             Action::FocusColumnFirst => Action::MruFirst,
             Action::FocusColumnLast => Action::MruLast,
             Action::CloseWindow => Action::MruCloseCurrentWindow,
-            x @ Action::Screenshot(_, _) => x.clone(),
+            x @ Action::Screenshot(_, _, _) => x.clone(),
             _ => continue,
         };
 
         binds.entry(bind.key.trigger).or_default().push(Bind {
-            action,
+            action: BoundAction::Press(action),
             ..bind.clone()
         });
     }

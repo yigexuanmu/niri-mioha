@@ -1,19 +1,24 @@
 use std::cell::{Cell, Ref, RefCell};
 use std::time::Duration;
 
+use calloop::timer::Timer;
+use calloop::{LoopHandle, RegistrationToken};
 use niri_config::{Color, Config, CornerRadius, GradientInterpolation, WindowRule};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::desktop::space::SpaceElement as _;
+use smithay::desktop::utils::surface_primary_scanout_output;
 use smithay::desktop::{PopupKind, PopupManager, Window};
 use smithay::output::{self, Output};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
-use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
-use smithay::wayland::compositor::{remove_pre_commit_hook, with_states, HookId, SurfaceData};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Serial, Size, Transform};
+use smithay::wayland::compositor::{
+    remove_pre_commit_hook, with_states, HookId, SurfaceAttributes, SurfaceData,
+};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::xdg::{
     SurfaceCachedState, ToplevelCachedState, ToplevelConfigure, ToplevelSurface,
@@ -27,6 +32,7 @@ use crate::layout::{
     ConfigureIntent, InteractiveResizeData, LayoutElement, LayoutElementRenderElement,
     LayoutElementRenderSnapshot, SizingMode,
 };
+use crate::niri::State;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::border::BorderRenderElement;
@@ -38,9 +44,7 @@ use crate::render_helpers::surface::{
     push_elements_from_surface_tree, render_snapshot_from_surface_tree,
 };
 use crate::render_helpers::xray::XrayPos;
-use crate::render_helpers::{
-    background_effect, BakedBuffer, RenderCtx, RenderIntent, RenderTarget,
-};
+use crate::render_helpers::{background_effect, BakedBuffer, RenderCtx};
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::Transaction;
 use crate::utils::{
@@ -48,6 +52,28 @@ use crate::utils::{
     with_toplevel_last_uncommitted_configure, with_toplevel_role, with_toplevel_role_and_current,
     ResizeEdge,
 };
+
+const SUSPENDED_STATE_SINCE: u32 = 6;
+
+/// How many frame callbacks a window out of view gets to draw a size that it was asked for.
+///
+/// Usually, it takes a handful. More are for windows that go on drawing in their old size while
+/// they are busy with the new one. There has to be an end, because some windows never respond.
+const MAX_FRAME_CALLBACKS_TO_RESIZE: u8 = 240;
+
+/// How many of them are left once the window has responded.
+///
+/// Some windows draw their new size only with one of the next frames. Others keep a size of their
+/// own, and we can't tell which one this is.
+const MAX_FRAME_CALLBACKS_AFTER_RESPONSE: u8 = 3;
+
+/// Frame callbacks for a window that was asked for another size.
+#[derive(Debug)]
+struct FrameCallbacksToResize {
+    /// The last configure.
+    serial: Serial,
+    left: u8,
+}
 
 #[derive(Debug)]
 pub struct Mapped {
@@ -81,6 +107,15 @@ pub struct Mapped {
     /// We set this after sending a configure to give invisible windows a chance to respond to
     /// resizes immediately, without waiting for a 1 second throttled callback.
     needs_frame_callback: bool,
+
+    /// The frame callbacks that this window can still get out of view to draw its new size.
+    ///
+    /// The one above isn't enough for that when the window hasn't committed yet what it's drawing,
+    /// or when it draws once more in its old size.
+    frame_callbacks_to_resize: Option<FrameCallbacksToResize>,
+
+    /// Whether to redraw the output of this window, so that it gets its frame callback.
+    needs_redraw_for_frame_callback: bool,
 
     /// Data of the offscreen element rendered in place of this window.
     ///
@@ -205,6 +240,9 @@ pub struct Mapped {
 
     /// Most recent monotonic time when the window had the focus.
     focus_timestamp: Option<Duration>,
+
+    /// Suspended XDG toplevel state machine.
+    suspend: Suspend,
 }
 
 niri_render_elements! {
@@ -227,6 +265,10 @@ impl MappedId {
 
     pub fn get(self) -> u64 {
         self.0
+    }
+
+    pub fn specific(id: u64) -> Self {
+        Self(id)
     }
 
     /// Converts the ID to a string that can be used as an identifier in
@@ -283,6 +325,17 @@ enum RequestSizeOnce {
     UseWindowSize,
 }
 
+/// Suspended XDG toplevel state machine.
+#[derive(Debug, Default)]
+enum Suspend {
+    #[default]
+    Visible,
+    AwaitingSuspension {
+        timer: RegistrationToken,
+    },
+    Suspended,
+}
+
 impl Mapped {
     pub fn new(window: Window, rules: ResolvedWindowRules, hook: HookId, config: &Config) -> Self {
         let surface = window.wl_surface().expect("no X11 support");
@@ -296,6 +349,8 @@ impl Mapped {
             need_to_recompute_rules: false,
             needs_configure: false,
             needs_frame_callback: false,
+            frame_callbacks_to_resize: None,
+            needs_redraw_for_frame_callback: false,
             offscreen_data: RefCell::new(None),
             is_urgent: false,
             is_minimized: false,
@@ -324,6 +379,7 @@ impl Mapped {
             is_pending_maximized: false,
             uncommitted_maximized: Vec::new(),
             focus_timestamp: None,
+            suspend: Suspend::default(),
         };
 
         rv.is_maximized = rv.sizing_mode().is_maximized();
@@ -513,13 +569,13 @@ impl Mapped {
 
     pub fn render_for_screen_cast<R: NiriRenderer>(
         &self,
-        renderer: &mut R,
+        ctx: RenderCtx<R>,
         scale: Scale<f64>,
         push: &mut dyn FnMut(WindowCastRenderElements<R>),
     ) {
         let bbox = self.window.bbox_with_popups().to_physical_precise_up(scale);
 
-        let has_border_shader = BorderRenderElement::has_shader(renderer);
+        let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
         let radius = self.geometry_corner_radius();
         let window_size = self
             .size()
@@ -559,19 +615,9 @@ impl Mapped {
             WindowCastRenderElements::from(elem)
         };
 
-        self.render(
-            RenderCtx {
-                renderer,
-                target: RenderTarget::Screencast,
-                intent: RenderIntent::Normal,
-                xray: None,
-            },
-            location,
-            scale,
-            1.,
-            XrayPos::default(),
-            &mut |elem| push(use_border(elem)),
-        );
+        self.render(ctx, location, scale, 1., XrayPos::default(), &mut |elem| {
+            push(use_border(elem))
+        });
     }
 
     pub fn get_focus_timestamp(&self) -> Option<Duration> {
@@ -595,16 +641,49 @@ impl Mapped {
         let needs_frame_callback = self.needs_frame_callback;
         self.needs_frame_callback = false;
 
+        let is_resizing = self.frame_callbacks_to_resize.is_some();
+        let was_sent = Cell::new(false);
+        let was_sent_ref = &was_sent;
+
         let should_send = move |surface: &WlSurface, states: &SurfaceData| {
             // Let primary_scan_out_output() run its logic and update internal state.
-            if let Some(output) = primary_scan_out_output(surface, states) {
-                return Some(output);
+            let output = primary_scan_out_output(surface, states)
+                // Send unconditionally to all surfaces if the window needs a surface callback.
+                .or_else(|| needs_frame_callback.then(|| output.clone()));
+
+            // Count only what the window waits for, so that it doesn't matter how long it takes to
+            // draw.
+            if is_resizing && output.is_some() {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                if !attributes.current().frame_callbacks.is_empty() {
+                    was_sent_ref.set(true);
+                }
             }
 
-            // Send unconditionally to all surfaces if the window needs a surface callback.
-            needs_frame_callback.then(|| output.clone())
+            output
         };
         self.window.send_frame(output, time, throttle, should_send);
+
+        if was_sent.get() {
+            if let Some(callbacks) = &mut self.frame_callbacks_to_resize {
+                callbacks.left = callbacks.left.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Whether the window should get frame callbacks even when it's out of view, because it has yet
+    /// to draw the size that it was asked for.
+    pub fn needs_frame_callbacks_to_resize(&self) -> bool {
+        let callbacks = self.frame_callbacks_to_resize.as_ref();
+        callbacks.is_some_and(|callbacks| callbacks.left > 0) && !self.has_requested_size()
+    }
+
+    pub fn take_needs_redraw_for_frame_callback(&mut self) -> bool {
+        std::mem::take(&mut self.needs_redraw_for_frame_callback)
+    }
+
+    fn has_requested_size(&self) -> bool {
+        self.requested_size() == Some(self.window.geometry().size)
     }
 
     pub fn update_tiled_state(&self, prefer_no_csd: bool) {
@@ -635,6 +714,98 @@ impl Mapped {
 
     pub fn is_suspended(&self) -> bool {
         self.is_suspended
+    }
+
+    /// Returns the physical bbox needed to fit a screenshot of this window.
+    pub fn capture_bbox(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.window.bbox_with_popups().to_physical_precise_up(scale)
+    }
+
+    /// Marks the window as visible and drops the suspended XDG toplevel state.
+    ///
+    /// Returns `true` if the toplevel state was changed and it needs a configure.
+    pub fn mark_visible(&mut self, event_loop: &LoopHandle<'static, State>) -> bool {
+        match std::mem::replace(&mut self.suspend, Suspend::Visible) {
+            Suspend::Visible => return false,
+            Suspend::AwaitingSuspension { timer } => {
+                event_loop.remove(timer);
+                return false;
+            }
+            Suspend::Suspended => (),
+        };
+
+        // A minimized window that set_suspended() suspended stays suspended.
+        if self.is_suspended {
+            return false;
+        }
+
+        let toplevel = self.toplevel();
+        if toplevel.xdg_toplevel().version() < SUSPENDED_STATE_SINCE {
+            return false;
+        }
+
+        toplevel.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Suspended);
+        });
+        true
+    }
+
+    /// Marks the window as invisible to track the suspended XDG toplevel state.
+    pub fn mark_invisible(&mut self, event_loop: &LoopHandle<'static, State>) {
+        match self.suspend {
+            Suspend::Visible => (),
+            Suspend::AwaitingSuspension { .. } | Suspend::Suspended => return,
+        };
+
+        // A 3 second timer matches Mutter.
+        // https://gitlab.gnome.org/GNOME/mutter/-/blob/fda760cace8a8bbca4ee9e0b267d406f8a7184fe/src/core/window.c#L110
+        let timer = Timer::from_duration(Duration::from_secs(3));
+        let surface = self.toplevel().wl_surface().downgrade();
+        let id = self.id();
+        let token = event_loop
+            .insert_source(timer, move |_, _, state| {
+                if let Ok(surface) = surface.upgrade() {
+                    if let Some((mapped, _)) =
+                        state.niri.layout.find_window_and_output_mut(&surface)
+                    {
+                        // Toplevel unmapping and remapping can retain the surface but the id will
+                        // change.
+                        if id == mapped.id() {
+                            match std::mem::replace(&mut mapped.suspend, Suspend::Suspended) {
+                                Suspend::AwaitingSuspension { .. } => (),
+                                s => error!("{id:?}: expected AwaitingSuspension, got {s:?}"),
+                            }
+
+                            let toplevel = mapped.toplevel();
+                            if toplevel.xdg_toplevel().version() >= SUSPENDED_STATE_SINCE {
+                                toplevel.with_pending_state(|state| {
+                                    state.states.set(xdg_toplevel::State::Suspended);
+                                });
+                                // Configure will be sent from refresh_layout() in the loop
+                                // callback.
+                            }
+                        }
+                    }
+                }
+                calloop::timer::TimeoutAction::Drop
+            })
+            .unwrap();
+        self.suspend = Suspend::AwaitingSuspension { timer: token };
+    }
+
+    pub fn is_marked_visible(&self) -> bool {
+        matches!(self.suspend, Suspend::Visible)
+    }
+
+    /// Returns whether a window has any surface with a primary scanout output set.
+    pub fn has_scanout_output(&self) -> bool {
+        let mut found_visible = false;
+        self.window.with_surfaces(|surface, states| {
+            if surface_primary_scanout_output(surface, states).is_some() {
+                found_visible = true;
+            }
+        });
+        found_visible
     }
 }
 
@@ -676,6 +847,10 @@ impl LayoutElement for Mapped {
         alpha: f32,
         push: &mut dyn FnMut(LayoutElementRenderElement<R>),
     ) {
+        if ctx.target.should_hide(self.rules.block_out_from) {
+            return;
+        }
+
         if ctx.target.should_block_out(self.rules.block_out_from) {
             let mut buffer = self.block_out_buffer.borrow_mut();
             buffer.resize(self.window.geometry().size.to_f64());
@@ -1031,6 +1206,11 @@ impl LayoutElement for Mapped {
         }
         self.is_suspended = suspended;
 
+        // Leave the window suspended if it's also suspended for being invisible.
+        if !suspended && matches!(self.suspend, Suspend::Suspended) {
+            return;
+        }
+
         self.toplevel().with_pending_state(|state| {
             if suspended {
                 state.states.set(xdg_toplevel::State::Suspended)
@@ -1133,6 +1313,8 @@ impl LayoutElement for Mapped {
         let _span =
             trace_span!("send_pending_configure", surface = ?toplevel.wl_surface().id()).entered();
 
+        let mut only_set_suspended = false;
+
         // If the window needs a configure, send it regardless.
         let has_pending_changes = self.needs_configure
             || with_toplevel_role(self.toplevel(), |role| {
@@ -1141,17 +1323,35 @@ impl LayoutElement for Mapped {
                     return false;
                 }
 
-                let current_server_size = role.current_server_state().size;
+                let mut current_server_state = role.current_server_state();
                 let server_pending = role.server_pending.as_mut().unwrap();
 
                 // With UseWindowSize, we do not consider size-only changes, because we will
                 // request the current window size and do not expect it to actually change.
                 if let Some(RequestSizeOnce::UseWindowSize) = self.request_size_once {
-                    server_pending.size = current_server_size;
+                    server_pending.size = current_server_state.size;
                 }
 
-                let server_pending = role.server_pending.as_ref().unwrap();
-                *server_pending != role.current_server_state()
+                if server_pending
+                    .states
+                    .contains(xdg_toplevel::State::Suspended)
+                {
+                    // The new state has Suspended; check if the current one didn't.
+                    if current_server_state
+                        .states
+                        .set(xdg_toplevel::State::Suspended)
+                    {
+                        // Check if the only change is setting the Suspended state.
+                        if *server_pending == current_server_state {
+                            only_set_suspended = true;
+                        }
+
+                        // The new state contains Suspended and the old one didn't.
+                        return true;
+                    }
+                }
+
+                *server_pending != current_server_state
             });
 
         if has_pending_changes {
@@ -1172,7 +1372,25 @@ impl LayoutElement for Mapped {
             // and such immediately, even when it's hidden. This especially matters for cases like
             // tabbed columns which compute their width based on all windows in the column, even
             // hidden ones.
-            self.needs_frame_callback = true;
+            //
+            // However, if the only change is going to Suspended state, don't send an extra frame
+            // callback. No "new frame" is required even if the client wants to acknowledge it, and
+            // furthermore, this extra frame callback makes some clients immediately think that they
+            // are no longer suspended (e.g. mpv).
+            if !only_set_suspended {
+                self.needs_frame_callback = true;
+
+                // When it was asked for another size and then for the current one again, it can
+                // still draw the one in between.
+                let has_size = self.has_requested_size();
+                if !has_size || self.frame_callbacks_to_resize.is_some() {
+                    self.frame_callbacks_to_resize = Some(FrameCallbacksToResize {
+                        serial,
+                        left: MAX_FRAME_CALLBACKS_TO_RESIZE,
+                    });
+                }
+                self.needs_redraw_for_frame_callback |= !has_size;
+            }
 
             if self.animate_next_configure {
                 self.animate_serials.push(serial);
@@ -1466,6 +1684,15 @@ impl LayoutElement for Mapped {
         if let Some(RequestSizeOnce::WaitingForCommit(serial)) = &self.request_size_once {
             if commit_serial.is_no_older_than(serial) {
                 self.request_size_once = Some(RequestSizeOnce::UseWindowSize);
+            }
+        }
+
+        if let Some(callbacks) = &mut self.frame_callbacks_to_resize {
+            if commit_serial.is_no_older_than(&callbacks.serial) {
+                callbacks.left = callbacks.left.min(MAX_FRAME_CALLBACKS_AFTER_RESPONSE);
+                if self.has_requested_size() {
+                    self.frame_callbacks_to_resize = None;
+                }
             }
         }
 

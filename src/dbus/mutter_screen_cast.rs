@@ -112,6 +112,18 @@ struct StreamParameters {
     size: Option<(i32, i32)>,
 }
 
+/// Properties of the PipeWire stream node, sent with `PipeWireStreamAddedV2`.
+#[derive(Debug, SerializeDict, Type, Value)]
+#[zvariant(signature = "dict")]
+pub struct PipeWireStreamProperties {
+    /// The id of the node.
+    #[zvariant(rename = "node-id")]
+    pub node_id: u32,
+    /// The unique object serial of the node.
+    #[zvariant(rename = "node-serial")]
+    pub node_serial: u64,
+}
+
 pub enum ScreenCastToNiri {
     PickSources(PickSourcesRequest),
     CancelPickSources(PickerRequestId),
@@ -137,12 +149,34 @@ pub enum NodeIdSink {
 }
 
 impl NodeIdSink {
-    pub fn deliver(&self, node_id: u32) -> anyhow::Result<()> {
+    pub fn deliver(&self, node_id: u32, node_serial: u64) -> anyhow::Result<()> {
         match self {
             NodeIdSink::MutterSignal(ctxt) => async_io::block_on(async {
-                Stream::pipe_wire_stream_added(ctxt, node_id)
-                    .await
-                    .context("error sending PipeWireStreamAdded")
+                let res_v1 = Stream::pipe_wire_stream_added(ctxt, node_id).await;
+                if let Err(err) = &res_v1 {
+                    warn!("error sending PipeWireStreamAdded: {err:?}");
+                }
+
+                // PipeWireStreamAddedV2 is like PipeWireStreamAdded, but with the node serial-id,
+                // added in ScreenCast V6. Both versions are sent for backward compability.
+                //
+                // Based on Mutter implementation: https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/5467
+                // xdp-gnome implementation: https://gitlab.gnome.org/GNOME/xdg-desktop-portal-gnome/-/merge_requests/276
+                trace!("sending PipeWireStreamAddedV2 with serial {node_serial}");
+                let props = PipeWireStreamProperties {
+                    node_id,
+                    node_serial,
+                };
+                let res_v2 = Stream::pipe_wire_stream_added_v2(ctxt, props).await;
+                if let Err(err) = &res_v2 {
+                    warn!("error sending PipeWireStreamAddedV2: {err:?}");
+                }
+
+                if res_v1.is_err() {
+                    res_v2.context("error sending PipeWireStreamAdded and PipeWireStreamAddedV2")
+                } else {
+                    Ok(())
+                }
             }),
             NodeIdSink::Channel(tx) => tx
                 .try_send(node_id)
@@ -217,7 +251,7 @@ impl ScreenCast {
 
     #[zbus(property)]
     async fn version(&self) -> i32 {
-        4
+        5
     }
 }
 
@@ -357,6 +391,12 @@ impl Stream {
     #[zbus(signal)]
     pub async fn pipe_wire_stream_added(ctxt: &SignalEmitter<'_>, node_id: u32)
         -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn pipe_wire_stream_added_v2(
+        ctxt: &SignalEmitter<'_>,
+        properties: PipeWireStreamProperties,
+    ) -> zbus::Result<()>;
 
     #[zbus(property)]
     async fn parameters(&self) -> StreamParameters {

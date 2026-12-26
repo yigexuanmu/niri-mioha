@@ -1,0 +1,164 @@
+Driving apps with `niri msg agent`
+
+  niri msg -j windows                              find the window's id
+  niri msg agent ui --id 7 --find Save             find where to click
+  niri msg agent click --id 7 227 521.5            click, and print what changed
+
+This page is about how the commands work together. For all options of one, see
+`niri msg agent COMMAND --help`.
+
+
+WHOSE POINTER AND KEYBOARD
+
+Actions use the agent seat, which has its own pointer, keyboard focus and
+clipboard. The user's cursor and focus stay where they are, and the window can
+be covered or on another workspace.
+
+  A new window of any app: launch it.
+  niri msg agent launch -- COMMAND
+
+  A window the user has open: use its id. GTK, Qt, Firefox and Alacritty accept
+  the agent seat. Chromium, Electron, kitty, Zed and X11 apps don't, and the
+  action fails with an error that says so.
+
+  Any window, with the user's own mouse and keyboard: add --user, see below.
+
+In `niri msg -j windows`, `is_agent` marks windows that were launched for the
+agent seat, and `is_focused` the one the user is in.
+
+
+LAUNCHING
+
+`launch` waits for the app's first window and prints it as JSON, with its id.
+Give slow apps more than the default 30 seconds with --timeout. The app gets
+niri's environment, not the shell's: set variables with `-- env NAME=VALUE
+COMMAND`, and use absolute paths.
+
+Apps that only run once hand over to the instance the user has open, unless they
+get a profile of their own:
+
+  niri msg agent firefox URL       separate, with a copy of the user's logins
+  niri msg agent launch -- mousepad --disable-server
+  niri msg agent launch -- code \
+    --user-data-dir="$HOME/.local/share/niri-agent/vscode"
+  niri msg agent launch -- env ACCESSIBILITY_ENABLED=1 chromium \
+    --user-data-dir="$HOME/.local/share/niri-agent/chromium" \
+    --force-renderer-accessibility --no-first-run URL
+
+
+FINDING THE POINT
+
+`ui` lists the controls of a window, each with the point to click:
+
+  $ niri msg agent ui --id 7 --find wrap
+  menu item 'Word Wrap' @ 227,521.5 (324x31)
+
+--find also matches roles ("heading 2") and parts of a web page that are
+scrolled out of view, marked "offscreen below" or "offscreen above": scroll
+there, then look again. Menu items often don't tell whether they are checked,
+and paragraphs don't show their text: capture the window to see those.
+
+Firefox and Chromium only list theirs if they were launched as shown above.
+Games, terminals and most X11 apps have no list at all. Capture the window
+instead, and give points as pixels of that image with --image:
+
+  niri msg agent capture --id 7 --path /tmp/7.png --max-size 1280
+  niri msg agent click --id 7 --image /tmp/7.png 288 29
+
+Capture again after the window's size changed. Captures include open menus.
+
+
+ACTING
+
+  niri msg agent click --id 7 288 29 --button right
+  niri msg agent click --id 7 288 29 --count 2
+  niri msg agent move --id 7 288 29                hover
+  niri msg agent scroll --id 7 300 500 --dy 400    down; negative is up
+  niri msg agent key --id 7 ctrl+shift+t           xkb names: Return, Page_Down
+  printf %s "any text" | niri msg agent type --id 7 -
+
+To drag, press, move and release:
+
+  niri msg agent button --id 7 --pressed true 10 10 &&
+  niri msg agent move --id 7 200 10 &&
+  niri msg agent button --id 7 --pressed false 200 10
+
+What an app copies on the agent seat stays there; no command reads it.
+
+
+WHAT CHANGED
+
+Actions wait until the window stops changing, for up to two seconds, and print a
+receipt as JSON:
+
+  changed          redrawn areas, in window coordinates
+  popups_opened    a menu or popup opened, and keys now go to it
+  windows_opened   new windows with their ids, for example dialogs
+  title            the new title, or null
+  settled          false if the window was still changing; games always are
+
+If all lists are empty and `title` is null, the action most likely missed. A
+change about 8 pixels wide in a text field is just the blinking cursor.
+
+--require-change turns a miss into exit status 3, to stop a chain:
+
+  niri msg agent --require-change click --id 7 304 120 &&
+  printf %s "some text" | niri msg agent type --id 7 - &&
+  niri msg agent --require-change key --id 7 ctrl+s
+
+
+GAMES
+
+  niri msg agent key --id 7 --hold 1500 w          hold a key, in milliseconds
+  niri msg agent click --id 7 --hold 2500 600 400
+  niri msg agent move-by --id 7 200 0              turn the camera to the right
+
+move-by needs the pointer in the window, so click there first. How far it turns
+depends on the game's mouse sensitivity: try it once and scale. Receipts can't
+show whether a click hit something, so capture afterward.
+
+Windows that aren't visible draw about once per second. To let games run at a
+usable speed there, the config needs a window rule with `match is-agent=true`
+and `offscreen-fps 30`.
+
+Steam starts games by itself, so they open as the user's windows: use --user.
+Old games in Proton, like those on the Source engine, can show anything but
+English as "?". Anti-cheat systems may take these commands for a cheat.
+
+
+THE USER'S MOUSE AND KEYBOARD
+
+With --user, niri brings the window into view, focuses it and moves the user's
+cursor. It waits until the user has been idle for a second, and stops as soon as
+they touch the mouse or keyboard.
+
+  niri msg agent click --user --id 12 300 200
+  niri msg agent key --user super+d                focused window or niri bind
+
+--output instead of --id reaches everything on a screen, like panels:
+
+  niri msg agent capture --output eDP-1 --path /tmp/o.png --max-size 1280
+  niri msg agent click --user --output eDP-1 --image /tmp/o.png 640 12
+
+`type` works no matter which input method is on; single letters sent with `key`
+go through it. Typing into X11 apps takes about 0.1 seconds per character, and
+the last ones can get lost on a busy machine, so check with a capture.
+
+Windows launched for the agent seat don't need --user and refuse it: a click by
+the user takes them over, see below. Nothing works with --user while the session
+is locked.
+
+
+WHEN IT FAILS
+
+Errors go to stderr and say what to do. Two need the user:
+
+  the user took over window N
+      They clicked into a window of the agent seat, for example to log in.
+      No window accepts actions until they focus another one.
+
+  error parsing request
+      The running niri is older than this command. The user updated niri and
+      has to log out and back in.
+
+Exit status: 0 done, 1 error, 2 wrong usage, 3 nothing changed.

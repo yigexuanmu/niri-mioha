@@ -54,6 +54,10 @@ pub struct Tile<W: LayoutElement> {
     /// sequence provides most-recently-minimized ordering for restore.
     pub(super) minimized_at: Option<u64>,
 
+    /// Where in the view this tile was, if its window was the last one shown when it was
+    /// minimized.
+    pub(super) minimized_x: Option<f64>,
+
     /// The border around the window.
     border: FocusRing,
 
@@ -225,6 +229,7 @@ impl<W: LayoutElement> Tile<W> {
         Self {
             window,
             minimized_at: None,
+            minimized_x: None,
             border: FocusRing::new(border_config.into()),
             focus_ring: FocusRing::new(focus_ring_config),
             focus_ring_shown: None,
@@ -1123,21 +1128,23 @@ impl<W: LayoutElement> Tile<W> {
         animate: bool,
         transaction: Option<Transaction>,
     ) {
-        self.window.request_size(
-            size.to_i32_round(),
-            SizingMode::Maximized,
-            animate,
-            transaction,
-        );
+        let size = size.to_i32_round();
+        let rules = self.window.rules();
+        let size = rules.apply_max_size(size);
+        let size = rules.apply_min_size(size);
+
+        self.window
+            .request_size(size, SizingMode::Maximized, animate, transaction);
     }
 
     pub fn request_fullscreen(&mut self, animate: bool, transaction: Option<Transaction>) {
-        self.window.request_size(
-            self.view_size.to_i32_round(),
-            SizingMode::Fullscreen,
-            animate,
-            transaction,
-        );
+        let size = self.view_size.to_i32_round();
+        let rules = self.window.rules();
+        let size = rules.apply_max_size(size);
+        let size = rules.apply_min_size(size);
+
+        self.window
+            .request_size(size, SizingMode::Fullscreen, animate, transaction);
     }
 
     pub fn min_size_nonfullscreen(&self) -> Size<f64, Logical> {
@@ -1180,7 +1187,7 @@ impl<W: LayoutElement> Tile<W> {
             return Point::from((0., 0.));
         }
 
-        let y = baba_is_float_offset(self.clock.now(), self.view_size.h);
+        let y = baba_is_float_offset(self.clock.now_unadjusted(), self.view_size.h);
         let y = round_logical_in_physical(self.scale, y);
         Point::from((0., y))
     }
@@ -1511,6 +1518,10 @@ impl<W: LayoutElement> Tile<W> {
         alpha_animations: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
+        if ctx.target.should_hide(self.window.rules().block_out_from) {
+            return;
+        }
+
         let _span = tracy_client::span!("Tile::render");
 
         let scale = Scale::from(self.scale);

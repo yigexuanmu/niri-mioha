@@ -784,9 +784,9 @@ impl<W: LayoutElement> GridOverview<W> {
 
     /// Updates the highlights drawn behind minimized cells.
     ///
-    /// `entries` carries the already-padded on-screen size of every minimized window's cell and
-    /// whether that window is urgent. Rings are kept across frames so their buffers (and with
-    /// them, damage tracking) stay stable.
+    /// `entries` carries where every window's tile is drawn in the grid and whether that window is
+    /// minimized or urgent. Rings are kept across frames so their buffers (and with them, damage
+    /// tracking) stay stable.
     pub(super) fn update_minimized_highlights(
         &mut self,
         entries: &[MinimizedHighlightEntry<W>],
@@ -838,6 +838,7 @@ impl<W: LayoutElement> GridOverview<W> {
                         urgent_gradient: None,
                         ..Default::default()
                     }),
+                    ring_loc: None,
                     dim_loc: None,
                     fade: Animation::new(self.clock.clone(), 0., 1., 0., fade_config),
                 },
@@ -857,34 +858,36 @@ impl<W: LayoutElement> GridOverview<W> {
                 continue;
             }
 
-            // Concentric with the window's rounded corners unless the config sets a radius, so
-            // that the frame's corners follow the focus ring's.
-            let frame_radius = match config.corner_radius {
-                Some(radius) => CornerRadius::from(radius as f32),
-                None => entry
-                    .tile_rect
-                    .map_or(CornerRadius::default(), |(_, radius)| {
-                        radius.expanded_by(config.padding as f32)
-                    }),
-            };
-            let mut ring_config = *highlight.ring.config();
-            ring_config.active_color = config.color;
-            ring_config.urgent_color = config.urgent_color;
-            highlight.ring.update_config(ring_config);
-            highlight.ring.update_render_elements(
-                entry.size,
-                true,
-                false,
-                entry.is_urgent,
-                Rectangle::default(),
-                frame_radius,
-                scale,
-                (grid_alpha * fade) as f32,
-            );
-
+            highlight.ring_loc = None;
             highlight.dim_loc = None;
-            if config.dim > 0. {
-                if let Some((rect, radius)) = entry.tile_rect {
+            if let Some((rect, radius)) = entry.tile_rect {
+                // Concentric with the window's rounded corners unless the config sets a radius, so
+                // that the frame's corners follow the focus ring's.
+                let padding = config.padding;
+                let frame_radius = match config.corner_radius {
+                    Some(radius) => CornerRadius::from(radius as f32),
+                    None => radius.expanded_by(padding as f32),
+                };
+                let mut ring_config = *highlight.ring.config();
+                ring_config.active_color = config.color;
+                ring_config.urgent_color = config.urgent_color;
+                highlight.ring.update_config(ring_config);
+
+                // Around the window rather than its cell, so that the frame moves along when a
+                // window is restored and goes to another cell.
+                highlight.ring.update_render_elements(
+                    rect.size + Size::from((padding * 2., padding * 2.)),
+                    true,
+                    false,
+                    entry.is_urgent,
+                    Rectangle::default(),
+                    frame_radius,
+                    scale,
+                    (grid_alpha * fade) as f32,
+                );
+                highlight.ring_loc = Some(rect.loc - Point::from((padding, padding)));
+
+                if config.dim > 0. {
                     highlight.dim.update_render_elements(
                         rect.size,
                         true,
@@ -913,7 +916,6 @@ impl<W: LayoutElement> GridOverview<W> {
         &self,
         renderer: &mut impl NiriRenderer,
         window: &W::Id,
-        location: Point<f64, Logical>,
         push: &mut dyn FnMut(FocusRingRenderElement),
     ) {
         let Some(highlight) = self
@@ -924,7 +926,15 @@ impl<W: LayoutElement> GridOverview<W> {
             return;
         };
 
-        highlight.ring.render(renderer, location, push);
+        if let Some(loc) = highlight.ring_loc {
+            highlight.ring.render(renderer, loc, push);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn minimized_highlight_loc(&self, window: &W::Id) -> Option<Point<f64, Logical>> {
+        let mut highlights = self.minimized_highlights.iter();
+        highlights.find(|h| &h.window == window)?.ring_loc
     }
 
     /// Renders the dark layer over a minimized window's thumbnail.
@@ -1829,12 +1839,9 @@ fn rect_center(r: Rectangle<f64, Logical>) -> Point<f64, Logical> {
 /// One grid cell, as input to [`GridOverview::update_minimized_highlights`].
 pub(super) struct MinimizedHighlightEntry<W: LayoutElement> {
     pub window: W::Id,
-    /// On-screen size of the cell, already grown by the configured padding.
-    pub size: Size<f64, Logical>,
     pub is_urgent: bool,
     pub is_minimized: bool,
-    /// The window's tile as drawn in the grid right now, with its corner radius, for the dim
-    /// layer.
+    /// The window's tile as drawn in the grid right now, with its corner radius.
     pub tile_rect: Option<(Rectangle<f64, Logical>, CornerRadius)>,
 }
 
@@ -1972,11 +1979,13 @@ fn lerp_radius(from: CornerRadius, to: CornerRadius, t: f32) -> CornerRadius {
     }
 }
 
-/// A highlight drawn behind the cell of a minimized window, with its own fade.
+/// A highlight drawn behind a minimized window, with its own fade.
 #[derive(Debug)]
 struct MinimizedHighlight<W: LayoutElement> {
     window: W::Id,
     ring: FocusRing,
+    /// Where `ring` goes, if the window shows.
+    ring_loc: Option<Point<f64, Logical>>,
     /// The dark layer over the thumbnail, a filled rectangle like `ring`.
     dim: FocusRing,
     /// Where `dim` goes, if it shows.

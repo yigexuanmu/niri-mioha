@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """List the controls of a window through its accessibility tree (AT-SPI), for the niri agent seat.
 
 Prints one line per visible control: role, name, state, and the point to click in window
@@ -7,7 +6,7 @@ Reading controls is faster and more exact than finding them in a screenshot, and
 text that's too small to read in an image.
 
 Usage:
-    agent-ui --id N [--all] [--find TEXT] [--json]
+    niri msg agent ui --id N [--all] [--find TEXT] [--offscreen] [--json]
 
     --id N       window id from `niri msg -j windows`
     --find TEXT  only controls whose name, role or text contains TEXT (case-insensitive)
@@ -16,10 +15,12 @@ Usage:
     --json       one JSON object per line instead of text
 
 Apps expose their tree only with accessibility on. GTK and Qt do by default. Firefox, Chromium
-and Electron apps need it at start, which `agent-firefox` does; for Chromium and Electron, launch
-with `env ACCESSIBILITY_ENABLED=1 app --force-renderer-accessibility`. Some apps (kitty, Alacritty,
+and Electron apps need it at start, which `niri msg agent firefox`
+does; for Chromium and Electron, launch with `env ACCESSIBILITY_ENABLED=1 app --force-renderer-accessibility`. Some apps (kitty, Alacritty,
 games, most Wayland-only toolkits) have no tree at all; then this prints nothing useful and the
 screenshot is the way.
+
+niri runs this file for `niri msg agent ui`, with its own path in NIRI.
 """
 
 import argparse
@@ -28,10 +29,16 @@ import os
 import subprocess
 import sys
 
-import gi
+# Without PyGObject, --help still works; main() says what is missing.
+try:
+    import gi
 
-gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi  # noqa: E402
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi  # noqa: E402
+except (ImportError, ValueError) as exc:
+    Atspi, ATSPI_ERROR = None, exc
+else:
+    ATSPI_ERROR = None
 
 NIRI = os.environ.get("NIRI", "niri")
 
@@ -49,12 +56,13 @@ CONTAINERS = {
     "page tab list", "list", "table", "tree", "tree table", "redundant object", "unknown",
     "document frame", "document web", "form", "landmark", "block quote", "article",
 }
+# Labels and the Atspi.StateType names they stand for.
 STATES = [
-    ("checked", Atspi.StateType.CHECKED),
-    ("selected", Atspi.StateType.SELECTED),
-    ("pressed", Atspi.StateType.PRESSED),
-    ("expanded", Atspi.StateType.EXPANDED),
-    ("focused", Atspi.StateType.FOCUSED),
+    ("checked", "CHECKED"),
+    ("selected", "SELECTED"),
+    ("pressed", "PRESSED"),
+    ("expanded", "EXPANDED"),
+    ("focused", "FOCUSED"),
 ]
 MAX_NODES = 20000
 
@@ -132,13 +140,23 @@ def value_of(obj):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--id", type=int, required=True)
-    parser.add_argument("--find")
-    parser.add_argument("--all", action="store_true")
-    parser.add_argument("--offscreen", action="store_true")
-    parser.add_argument("--json", action="store_true")
+    parser = argparse.ArgumentParser(prog="niri msg agent ui", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--id", type=int, required=True, metavar="N",
+                        help="window id from `niri msg -j windows`")
+    parser.add_argument("--find", metavar="TEXT",
+                        help="only controls whose name, role or text contains TEXT")
+    parser.add_argument("--all", action="store_true",
+                        help="also list containers and unnamed text")
+    parser.add_argument("--offscreen", action="store_true",
+                        help="also list parts of web pages scrolled out of view (implied by --find)")
+    parser.add_argument("--json", action="store_true",
+                        help="one JSON object per line instead of text")
     args = parser.parse_args()
+    if Atspi is None:
+        sys.exit(
+            f"this needs PyGObject and AT-SPI ({ATSPI_ERROR}); "
+            "python3 -c \"import gi; gi.require_version('Atspi', '2.0')\" must work"
+        )
 
     info = niri_info(args.id)
     pid = info.get("pid")
@@ -187,12 +205,16 @@ def main():
     count = 0
     lines = []
 
-    def emit(obj, role, name, rect, origin, depth, div):
+    def emit(obj, role, name, ss, rect, origin, depth, div):
         x, y, rw, rh = (v / div for v in rect)
         cx = round(x + rw / 2 - origin[0], 1)
         cy = round(y + rh / 2 - origin[1], 1)
         rw, rh = round(rw), round(rh)
-        states = [label for label, st in STATES if obj.get_state_set().contains(st)]
+        # The state set walk() already has: asking again fails if the node vanished meanwhile.
+        try:
+            states = [label for label, st in STATES if ss.contains(getattr(Atspi.StateType, st))]
+        except Exception:
+            states = []
         # Scrolled out of view: listed so that the caller knows to scroll, not to click there.
         if cy < 0:
             states.append("offscreen above")
@@ -201,7 +223,6 @@ def main():
         elif cx < 0 or cx > w:
             states.append("offscreen")
         try:
-            ss = obj.get_state_set()
             if not ss.contains(Atspi.StateType.ENABLED) and role in INTERACTIVE:
                 states.append("disabled")
         except Exception:
@@ -274,7 +295,7 @@ def main():
             or role == "static" and name
         )
         if listed:
-            emit(obj, role, name, rect, origin, depth, div)
+            emit(obj, role, name, ss, rect, origin, depth, div)
 
         # Nothing interesting below a text field or a link, besides its text.
         if role in ("entry", "password text", "link") and not args.all:

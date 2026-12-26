@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Launch Firefox for the niri agent seat with the user's current logins.
 
 The agent's Firefox has its own profile (two Firefox processes can't share one), so it starts
@@ -11,10 +10,12 @@ The copy goes one way. What the agent's Firefox changes (new logins, logouts) is
 the next launch and never reaches the user's profile.
 
 Usage:
-    agent-firefox [--no-sync] [--source PROFILE_DIR] [URL...]
+    niri msg agent firefox [--no-sync] [--source PROFILE_DIR] [URL...]
 
 Prints the JSON line of `niri msg agent launch` with the new window's id. If the agent's Firefox
 is already running, opens the URLs in a new window of it without syncing (its files are in use).
+
+niri runs this file for `niri msg agent firefox`, with its own path in NIRI.
 """
 
 import argparse
@@ -34,13 +35,14 @@ HOME = Path.home()
 AGENT_PROFILE = HOME / ".local/share/niri-agent/firefox"
 FIREFOX_DIR = HOME / ".mozilla/firefox"
 
-# Login state: copied whole each time, replacing the agent's version.
+# Login state: copied whole each time, replacing the agent's version; one the source doesn't have
+# is removed from the agent's profile (with a database's -wal, -shm and -journal).
 PLAIN_FILES = ["logins.json", "logins-backup.json", "containers.json"]
 SQLITE_FILES = ["cookies.sqlite", "key4.db", "permissions.sqlite"]
 
 # Keeps the agent's Firefox quiet: no first-run pages, no restore prompt, no default-browser nag.
 USER_JS = """\
-// Written by agent-firefox.
+// Written by `niri msg agent firefox`.
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -54,7 +56,7 @@ user_pref("browser.translations.automaticallyPopup", false);
 
 
 def die(msg):
-    print(f"agent-firefox: {msg}", file=sys.stderr)
+    print(f"agent firefox: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
@@ -87,9 +89,25 @@ def is_running(profile):
         target = os.readlink(lock)
     except OSError:
         return False
-    # The link reads "host:+pid".
+    # The link reads "host:+pid". A pid that is gone, or now belongs to another program, is a
+    # stale lock left by a Firefox that didn't exit cleanly.
     pid = target.rpartition("+")[2]
-    return pid.isdigit() and Path(f"/proc/{pid}").exists()
+    if not pid.isdigit():
+        return False
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0]
+    except OSError:
+        return False
+    return (comm.startswith("firefox") or comm == "GeckoMain"
+            or os.path.basename(argv0).startswith(b"firefox"))
+
+
+def no_link(path):
+    """Before writing a name of the agent's profile: a symlink there goes itself, so the write stays
+    in the profile instead of following it."""
+    if path.is_symlink():
+        path.unlink()
 
 
 def copy_sqlite(src, dst, tmp):
@@ -121,6 +139,7 @@ def copy_sqlite(src, dst, tmp):
         if ok:
             for suffix in ("-wal", "-shm", "-journal"):
                 dst.with_name(dst.name + suffix).unlink(missing_ok=True)
+            no_link(dst)        # across file systems move copies, and a copy follows a link
             shutil.move(copy, dst)
             return
         time.sleep(0.2)
@@ -137,20 +156,30 @@ def lz4_block(src, size):
         length = token >> 4
         if length == 15:
             while True:
+                if i >= n:
+                    raise ValueError("bad lz4 data")
                 b = src[i]
                 i += 1
                 length += b
                 if b != 255:
                     break
+        if i + length > n:
+            raise ValueError("bad lz4 data")
         out += src[i : i + length]
         i += length
         if i >= n:
             break
+        if i + 2 > n:
+            raise ValueError("bad lz4 data")
         offset = src[i] | (src[i + 1] << 8)
         i += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError("bad lz4 data")
         length = token & 15
         if length == 15:
             while True:
+                if i >= n:
+                    raise ValueError("bad lz4 data")
                 b = src[i]
                 i += 1
                 length += b
@@ -178,7 +207,7 @@ def session_cookies(profile):
                 continue
             size = struct.unpack("<I", data[8:12])[0]
             return json.loads(lz4_block(data[12:], size)).get("cookies", [])
-        except (OSError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError, json.JSONDecodeError, struct.error):
             continue
     return []
 
@@ -202,11 +231,15 @@ def origin_attributes(attrs):
 
 def add_session_cookies(db_path, cookies):
     """Stores session cookies as cookies that last a day, so the agent's Firefox loads them."""
-    if not cookies:
-        return 0
+    if not cookies or not db_path.is_file():
+        return 0                # no cookie database to add to; Firefox makes one on first start
     now_us = int(time.time() * 1_000_000)
     expiry_ms = int((time.time() + 86400) * 1000)
     db = sqlite3.connect(db_path)
+    table = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'moz_cookies'"
+    if not db.execute(table).fetchone():
+        db.close()
+        return 0
     rows = []
     for c in cookies:
         rows.append(
@@ -238,20 +271,36 @@ def add_session_cookies(db_path, cookies):
     return len(rows)
 
 
+def drop(path):
+    """Removes a file or folder of the agent's profile. A symlink goes itself, not what it points to."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
 def sync(source, agent):
     agent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="agent-firefox-") as tmp:
         tmp = Path(tmp)
         for name in SQLITE_FILES:
-            copy_sqlite(source / name, agent / name, tmp)
+            if (source / name).exists():
+                copy_sqlite(source / name, agent / name, tmp)
+            else:
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    drop(agent / f"{name}{suffix}")
         for name in PLAIN_FILES:
             if (source / name).exists():
+                no_link(agent / name)
                 shutil.copy2(source / name, agent / name)
+            else:
+                drop(agent / name)
 
     cookies = add_session_cookies(agent / "cookies.sqlite", session_cookies(source))
 
     # Site storage; the per-site caches are big and not needed for logins.
     if (source / "storage").is_dir():
+        no_link(agent / "storage")
         subprocess.run(
             [
                 "rsync", "-a", "--delete",
@@ -260,13 +309,17 @@ def sync(source, agent):
             ],
             check=True,
         )
+    else:
+        drop(agent / "storage")
 
+    no_link(agent / "user.js")
     (agent / "user.js").write_text(USER_JS)
     return cookies
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(
+        prog="niri msg agent firefox", description=__doc__.split("\n\n")[0])
     parser.add_argument("--no-sync", action="store_true", help="launch without copying logins")
     parser.add_argument("--source", type=Path, help="profile to copy from (default: the user's)")
     parser.add_argument("--profile", type=Path, default=AGENT_PROFILE, help="agent's profile")
@@ -274,26 +327,32 @@ def main():
     args = parser.parse_args()
 
     agent = args.profile
+    # A profile folder that is a symlink is fine (kept on another disk); one that points nowhere is not.
+    if agent.is_symlink() and not agent.exists():
+        die(f"{agent} is a symlink to {os.readlink(agent)}, which does not exist: "
+            "create that folder or remove the link")
     running = is_running(agent)
     if not running and not args.no_sync:
         source = args.source or default_profile()
         if not source.is_dir():
             die(f"{source} is not a Firefox profile")
+        if not shutil.which("rsync"):
+            die("copying the logins needs rsync; install it, or launch without them with --no-sync")
         start = time.monotonic()
         cookies = sync(source, agent)
         print(
-            f"agent-firefox: copied logins from {source.name} "
+            f"agent firefox: copied logins from {source.name} "
             f"({cookies} session cookies) in {time.monotonic() - start:.1f} s",
             file=sys.stderr,
         )
     elif running:
-        print("agent-firefox: the agent's Firefox is running, opening a new window in it",
+        print("agent firefox: the agent's Firefox is running, opening a new window in it",
               file=sys.stderr)
 
     agent.mkdir(parents=True, exist_ok=True)
     # Firefox hands a launch off only to an instance with the same profile, so the user's
     # Firefox is never involved, and a running agent Firefox opens a new window.
-    # Accessibility on, so that `agent-ui` can list the page's controls.
+    # Accessibility on, so that `niri msg agent ui` can list the page's controls.
     firefox = ["env", "GNOME_ACCESSIBILITY=1", "firefox", "--profile", str(agent)]
     if running:
         firefox.append("--new-window")

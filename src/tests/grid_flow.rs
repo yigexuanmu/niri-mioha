@@ -8,6 +8,7 @@
 use client::ClientId;
 use niri_config::{Action, Config};
 use niri_ipc::PositionChange;
+use smithay::backend::input::InputTime;
 use smithay::desktop::Window;
 use smithay::utils::{Logical, Rectangle};
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -133,7 +134,7 @@ impl Flow {
     fn toggle_grid(&mut self) {
         self.f
             .niri_state()
-            .do_action(Action::ToggleGridOverview, false);
+            .do_action(Action::ToggleGridOverview, false, InputTime::now());
         self.settle();
     }
 
@@ -281,7 +282,7 @@ fn grid_focus_is_the_active_window_over_ipc() {
     // title of, before the grid closes.
     flow.f
         .niri_state()
-        .do_action(Action::FocusColumnLeft, false);
+        .do_action(Action::FocusColumnLeft, false, InputTime::now());
     flow.settle();
     assert_ne!(ipc_active(&mut flow), before);
     assert_eq!(ipc_active(&mut flow), grid_focus(&mut flow));

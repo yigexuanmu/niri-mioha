@@ -29,7 +29,7 @@ pub struct Cli {
     pub session: bool,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
-    pub command: Vec<OsString>,
+    pub command: Vec<String>,
 
     #[command(subcommand)]
     pub subcommand: Option<Sub>,
@@ -113,11 +113,15 @@ pub enum Msg {
     OverviewState,
     /// List screencasts.
     Casts,
-    /// Drive the agent seat, a second input seat for automation.
+    /// Drive apps from a program.
     ///
-    /// The agent seat has its own pointer and keyboard focus, so it can click and type into a
-    /// window without moving your cursor or focus. Points are in logical pixels relative to the
-    /// window's top-left corner; `capture` writes the window image to stdout.
+    /// Actions go through the agent seat, which has its own pointer and keyboard focus, so it can
+    /// click and type into a window without moving your cursor or focus. With --user, they go
+    /// through your own mouse and keyboard, which works with every app. Points are in logical
+    /// pixels relative to the window's top-left corner; `capture` writes the window image to
+    /// stdout.
+    ///
+    /// See `niri msg agent guide` for how to use these together.
     Agent {
         /// Treat the points of pointer actions as pixels of this image from `capture --path`.
         #[arg(long, global = true)]
@@ -127,10 +131,36 @@ pub enum Msg {
         #[arg(long, global = true)]
         require_change: bool,
         #[command(subcommand)]
-        action: AgentAction,
+        command: AgentCommand,
     },
     /// Send a raw JSON request to the compositor, reading from stdin.
     RawRequest,
+}
+
+#[derive(Subcommand)]
+pub enum AgentCommand {
+    /// Explain how to drive apps with these commands, step by step.
+    Guide,
+    /// List the controls of a window and where to click them, from its accessibility tree.
+    ///
+    /// Needs Python 3 with PyGObject, and AT-SPI. See `niri msg agent ui --help` for the options.
+    #[command(disable_help_flag = true)]
+    Ui {
+        /// Options of the script.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Launch a Firefox for the agent seat, with a copy of your logins.
+    ///
+    /// Needs Python 3 and rsync. See `niri msg agent firefox --help` for the options.
+    #[command(disable_help_flag = true)]
+    Firefox {
+        /// Options of the script, and URLs to open.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    #[command(flatten)]
+    Action(AgentAction),
 }
 
 #[derive(Clone, Debug, clap::ValueEnum)]

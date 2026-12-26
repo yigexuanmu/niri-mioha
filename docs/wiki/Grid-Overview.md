@@ -59,6 +59,7 @@ Activating that cell restores the window, and so does closing the grid while tha
 
 Minimized cells count as normal cells for navigation *and* for moving:
 moving a window with `move-column-left`/`move-column-right` steps onto the minimized cell instead of jumping over it, and moving a minimized cell itself reorders it without restoring it.
+Moving it to another workspace or monitor restores it, and so does consuming it into a column, or switching it between floating and tiling.
 Outside the grid overview minimized windows are invisible, so moves there jump over them as before.
 
 Pressing [`minimize-window`](./Configuration:-Key-Bindings.md#minimize-window) on a minimized cell restores the window in place: it goes back into the layout, loses its frame and its dark layer, and the grid stays open on it.

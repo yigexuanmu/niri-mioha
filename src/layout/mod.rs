@@ -206,7 +206,6 @@ pub trait LayoutElement {
     }
 
     /// Renders the background effect behind the main surface of the element.
-    #[allow(clippy::too_many_arguments)]
     fn render_background_effect(
         &self,
         _ctx: RenderCtx<GlesRenderer>,
@@ -933,6 +932,30 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn remove_output(&mut self, output: &Output) {
+        // A resize follows how far the pointer is from where it started. If the pointer is on no
+        // output after this (it was on this one, or the others change their positions), its next
+        // motion makes it jump, and the window would take on a size that nobody asked for.
+        for ws in self.workspaces_mut() {
+            ws.interactive_resize_end(None);
+        }
+
+        // A window that's being dragged is on no workspace, so it doesn't move along with the
+        // workspaces below.
+        let dragged = self
+            .interactive_move
+            .as_ref()
+            .and_then(|state| state.moving())
+            .filter(|move_| move_.output == *output)
+            .map(|move_| move_.tile.window().id().clone());
+
+        if let Some(window) = &dragged {
+            // There will be nothing left to drag over, so the window lands where it is. This way
+            // it's back in this place when an output connects.
+            if self.monitors().all(|mon| mon.output == *output) {
+                self.interactive_move_end(window);
+            }
+        }
+
         self.monitor_set = match mem::take(&mut self.monitor_set) {
             MonitorSet::Normal {
                 mut monitors,
@@ -997,6 +1020,13 @@ impl<W: LayoutElement> Layout<W> {
             MonitorSet::NoOutputs { .. } => {
                 panic!("tried to remove output when there were already none")
             }
+        };
+
+        if let (Some(window), Some(output)) = (dragged, self.active_output().cloned()) {
+            // The drag goes on over this output. We don't know where the pointer is now, so keep
+            // the window in the middle, where it's in view, until the next pointer motion.
+            let center = output_size(&output).downscale(2.).to_point();
+            self.interactive_move_update(&window, Point::default(), output, center);
         }
     }
 
@@ -1026,7 +1056,6 @@ impl<W: LayoutElement> Layout<W> {
     /// Adds a new window to the layout.
     ///
     /// Returns an output that the window was added to, if there were any outputs.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_window(
         &mut self,
         window: W,
@@ -1600,6 +1629,24 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         mon.update_output_size();
+
+        // An interactively moved window isn't on any workspace, so it's updated separately.
+        if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+            if move_.output == *output {
+                move_.tile.window().set_preferred_scale_transform(
+                    output.current_scale(),
+                    output.current_transform(),
+                );
+
+                let view_size = output_size(output);
+                let scale = output.current_scale().fractional_scale();
+                let options = Options::clone(&self.options)
+                    .with_merged_layout(move_.output_config.as_ref())
+                    .with_merged_layout(move_.workspace_config.as_ref().map(|(_, c)| c))
+                    .adjusted_for_scale(scale);
+                move_.tile.update_config(view_size, scale, Rc::new(options));
+            }
+        }
     }
 
     pub fn scroll_amount_to_activate(&self, window: &W::Id) -> f64 {
@@ -1696,7 +1743,7 @@ impl<W: LayoutElement> Layout<W> {
                         Some(WorkspaceSwitch::Gesture(gesture))
                             if gesture.current_idx.floor() == workspace_idx as f64
                                 || gesture.current_idx.ceil() == workspace_idx as f64 => {}
-                        _ => mon.switch_workspace(workspace_idx),
+                        _ => mon.switch_workspace(workspace_idx, true),
                     }
 
                     return;
@@ -1750,7 +1797,7 @@ impl<W: LayoutElement> Layout<W> {
                         Some(WorkspaceSwitch::Gesture(gesture))
                             if gesture.current_idx.floor() == workspace_idx as f64
                                 || gesture.current_idx.ceil() == workspace_idx as f64 => {}
-                        _ => mon.switch_workspace(workspace_idx),
+                        _ => mon.switch_workspace(workspace_idx, true),
                     }
 
                     return;
@@ -1964,11 +2011,11 @@ impl<W: LayoutElement> Layout<W> {
         self.monitors().map(|mon| &mon.output)
     }
 
-    pub fn move_left(&mut self) {
+    pub fn move_left(&mut self, focus: bool) {
         if self
             .run_active_grid_move_action(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_left();
+                    workspace.move_left(focus);
                 }
             })
             .is_some()
@@ -1981,14 +2028,14 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_left();
+        workspace.move_left(focus);
     }
 
-    pub fn move_right(&mut self) {
+    pub fn move_right(&mut self, focus: bool) {
         if self
             .run_active_grid_move_action(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_right();
+                    workspace.move_right(focus);
                 }
             })
             .is_some()
@@ -2001,14 +2048,14 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_right();
+        workspace.move_right(focus);
     }
 
-    pub fn move_column_to_first(&mut self) {
+    pub fn move_column_to_first(&mut self, focus: bool) {
         if self
             .run_active_grid_move_action(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_column_to_first();
+                    workspace.move_column_to_first(focus);
                 }
             })
             .is_some()
@@ -2021,14 +2068,14 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_first();
+        workspace.move_column_to_first(focus);
     }
 
-    pub fn move_column_to_last(&mut self) {
+    pub fn move_column_to_last(&mut self, focus: bool) {
         if self
             .run_active_grid_move_action(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_column_to_last();
+                    workspace.move_column_to_last(focus);
                 }
             })
             .is_some()
@@ -2041,14 +2088,14 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_last();
+        workspace.move_column_to_last(focus);
     }
 
     pub fn move_column_left_or_to_output(&mut self, output: &Output) -> bool {
         if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_move_action() {
             let moved_within = self
                 .active_workspace_mut()
-                .is_some_and(|workspace| workspace.move_left());
+                .is_some_and(|workspace| workspace.move_left(true));
             // A minimized cell is only reordered within its workspace: moving it to another output
             // would act on the active column, which belongs to a different window.
             let to_output = !moved_within && !self.is_window_minimized(&focus_id);
@@ -2067,7 +2114,7 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         }
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.move_left() {
+            if workspace.move_left(true) {
                 return false;
             }
         }
@@ -2080,7 +2127,7 @@ impl<W: LayoutElement> Layout<W> {
         if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_move_action() {
             let moved_within = self
                 .active_workspace_mut()
-                .is_some_and(|workspace| workspace.move_right());
+                .is_some_and(|workspace| workspace.move_right(true));
             // A minimized cell is only reordered within its workspace: moving it to another output
             // would act on the active column, which belongs to a different window.
             let to_output = !moved_within && !self.is_window_minimized(&focus_id);
@@ -2099,7 +2146,7 @@ impl<W: LayoutElement> Layout<W> {
             return false;
         }
         if let Some(workspace) = self.active_workspace_mut() {
-            if workspace.move_right() {
+            if workspace.move_right(true) {
                 return false;
             }
         }
@@ -2108,11 +2155,11 @@ impl<W: LayoutElement> Layout<W> {
         true
     }
 
-    pub fn move_column_to_index(&mut self, index: usize) {
+    pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
         if self
             .run_active_grid_move_action(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_column_to_index(index);
+                    workspace.move_column_to_index(index, focus);
                 }
             })
             .is_some()
@@ -2125,14 +2172,14 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_column_to_index(index);
+        workspace.move_column_to_index(index, focus);
     }
 
-    pub fn move_down(&mut self) {
+    pub fn move_down(&mut self, focus: bool) {
         if self
             .run_active_grid_move_action_preserving_move_animations(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_down();
+                    workspace.move_down(focus);
                 }
             })
             .is_some()
@@ -2145,14 +2192,14 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_down();
+        workspace.move_down(focus);
     }
 
-    pub fn move_up(&mut self) {
+    pub fn move_up(&mut self, focus: bool) {
         if self
             .run_active_grid_move_action_preserving_move_animations(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.move_up();
+                    workspace.move_up(focus);
                 }
             })
             .is_some()
@@ -2165,7 +2212,7 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.move_up();
+        workspace.move_up(focus);
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
@@ -2711,9 +2758,10 @@ impl<W: LayoutElement> Layout<W> {
             };
             monitor
         };
-        monitor.move_to_workspace(window, idx, activate);
+        let moved = monitor.move_to_workspace(window, idx, activate);
 
-        if let Some((ws_id, focus, snapshots)) = source_grid {
+        // If the window is there already, leave the grid and its focus alone.
+        if let Some((ws_id, focus, snapshots)) = source_grid.filter(|_| moved) {
             self.refresh_grid_workspace_after_action(ws_id, focus, true, snapshots);
         }
     }
@@ -2734,6 +2782,113 @@ impl<W: LayoutElement> Layout<W> {
         }
         let focus = ws.grid_focused_window_id().filter(|focus| focus != window);
         Some((ws.id(), focus, ws.grid_window_visual_snapshots()))
+    }
+
+    /// Moves the focused window to a new workspace right below or above the reference workspace.
+    ///
+    /// Without a reference, uses the active workspace. A reference without an output means the
+    /// active output.
+    pub fn move_to_new_workspace(
+        &mut self,
+        reference: Option<(Option<Output>, usize)>,
+        below: bool,
+        focus: bool,
+    ) {
+        let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
+            return;
+        };
+
+        let activate = if focus {
+            ActivateWindow::Smart
+        } else {
+            ActivateWindow::No
+        };
+
+        if let Some(output) = output {
+            self.move_to_output(None, &output, Some(idx), activate);
+        } else {
+            // This animates the window and the view the same way as move-window-to-workspace,
+            // since the new workspace is a regular workspace by now.
+            self.move_to_workspace(None, idx, activate);
+        }
+    }
+
+    /// Moves the focused column to a new workspace right below or above the reference workspace.
+    ///
+    /// Without a reference, uses the active workspace. A reference without an output means the
+    /// active output.
+    pub fn move_column_to_new_workspace(
+        &mut self,
+        reference: Option<(Option<Output>, usize)>,
+        below: bool,
+        focus: bool,
+    ) {
+        let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
+            return;
+        };
+
+        if let Some(output) = output {
+            self.move_column_to_output(&output, Some(idx), focus);
+        } else {
+            self.move_column_to_workspace(idx, focus);
+        }
+    }
+
+    /// Adds a workspace right below or above the reference workspace to move the focused window
+    /// or column to.
+    ///
+    /// Returns the workspace's output (`None` for the active output) and index, or `None` if
+    /// there's nothing to move.
+    fn add_workspace_for_move(
+        &mut self,
+        reference: Option<(Option<Output>, usize)>,
+        below: bool,
+    ) -> Option<(Option<Output>, usize)> {
+        if let Some(InteractiveMoveState::Moving(_)) = &self.interactive_move {
+            return None;
+        }
+
+        // Check this before adding a workspace so that we don't leave a stray empty one. With the
+        // grid open, the moves take the window that is selected there.
+        if self.grid_move_guard() {
+            let ws = self.active_workspace()?;
+            let id = ws.grid_focused_window_id()?;
+            // A workspace remembers its selection after its grid was closed.
+            if !ws.is_grid_overview_open() || !ws.has_window(&id) {
+                return None;
+            }
+        } else {
+            self.active_monitor_ref()?.active_window()?;
+        }
+
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return None;
+        };
+
+        let (mon_idx, ref_idx) = match reference {
+            Some((Some(output), ref_idx)) => {
+                let mon_idx = monitors.iter().position(|mon| mon.output == output)?;
+                (mon_idx, ref_idx)
+            }
+            Some((None, ref_idx)) => (*active_monitor_idx, ref_idx),
+            None => {
+                let mon_idx = *active_monitor_idx;
+                (mon_idx, monitors[mon_idx].active_workspace_idx)
+            }
+        };
+
+        let mon = &mut monitors[mon_idx];
+        let ref_idx = ref_idx.min(mon.workspaces.len() - 1);
+        let idx = if below { ref_idx + 1 } else { ref_idx };
+        let new_idx = mon.add_or_reuse_empty_workspace_at(idx);
+
+        let output = (mon_idx != *active_monitor_idx).then(|| mon.output.clone());
+        Some((output, new_idx))
     }
 
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
@@ -2793,39 +2948,39 @@ impl<W: LayoutElement> Layout<W> {
         monitor.move_column_to_workspace(idx, activate);
     }
 
-    pub fn switch_workspace_up(&mut self) {
+    pub fn switch_workspace_up(&mut self, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_up();
+        monitor.switch_workspace_up(animate);
     }
 
-    pub fn switch_workspace_down(&mut self) {
+    pub fn switch_workspace_down(&mut self, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_down();
+        monitor.switch_workspace_down(animate);
     }
 
-    pub fn switch_workspace(&mut self, idx: usize) {
+    pub fn switch_workspace(&mut self, idx: usize, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace(idx);
+        monitor.switch_workspace(idx, animate);
     }
 
-    pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize) {
+    pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_auto_back_and_forth(idx);
+        monitor.switch_workspace_auto_back_and_forth(idx, animate);
     }
 
-    pub fn switch_workspace_previous(&mut self) {
+    pub fn switch_workspace_previous(&mut self, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_previous();
+        monitor.switch_workspace_previous(animate);
     }
 
     pub fn consume_into_column(&mut self) {
@@ -2878,11 +3033,11 @@ impl<W: LayoutElement> Layout<W> {
         workspace.expel_from_column();
     }
 
-    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection) {
+    pub fn swap_window_in_direction(&mut self, direction: ScrollDirection, focus: bool) {
         if self
             .run_active_grid_move_action(|this| {
                 if let Some(workspace) = this.active_workspace_mut() {
-                    workspace.swap_window_in_direction(direction);
+                    workspace.swap_window_in_direction(direction, focus);
                 }
             })
             .is_some()
@@ -2895,7 +3050,7 @@ impl<W: LayoutElement> Layout<W> {
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
-        workspace.swap_window_in_direction(direction);
+        workspace.swap_window_in_direction(direction, focus);
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
@@ -3049,6 +3204,19 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Finds where the window is drawn, unless its workspace is out of view.
+    ///
+    /// Returns the output and the position of the window geometry on it.
+    pub fn window_render_loc(&self, window: &W::Id) -> Option<(&Output, Point<f64, Logical>)> {
+        self.monitors().find_map(|mon| {
+            mon.workspaces_with_render_geo().find_map(|(ws, geo)| {
+                ws.tiles_with_render_positions()
+                    .find(|(tile, _, _)| tile.window().id() == window)
+                    .map(|(tile, pos, _)| (mon.output(), geo.loc + pos + tile.window_loc()))
+            })
+        })
+    }
+
     /// Returns the window under the cursor and the hit type.
     pub fn window_under(
         &self,
@@ -3118,6 +3286,11 @@ impl<W: LayoutElement> Layout<W> {
                     move_win_id = Some(window_id.clone());
                 }
                 InteractiveMoveState::Moving(move_) => {
+                    assert!(
+                        self.monitors().any(|mon| mon.output == move_.output),
+                        "interactively moved window must be on an existing output"
+                    );
+
                     assert_eq!(self.clock, move_.tile.clock);
                     if move_.is_floating {
                         assert!(
@@ -3824,10 +3997,6 @@ impl<W: LayoutElement> Layout<W> {
         workspace.set_column_width(change);
     }
 
-    fn interactive_move_is_moving(&self) -> bool {
-        matches!(self.interactive_move, Some(InteractiveMoveState::Moving(_)))
-    }
-
     pub fn set_window_width(&mut self, window: Option<&W::Id>, change: SizeChange) {
         // Layout operations are no-ops for minimized windows.
         if let Some(id) = window {
@@ -3945,6 +4114,9 @@ impl<W: LayoutElement> Layout<W> {
                 move_.is_floating = !move_.is_floating;
                 // When going to floating, restore the floating window size.
                 if move_.is_floating {
+                    // That unmaximizes it, so don't maximize it on drop if it goes back to tiling.
+                    move_.is_maximized = false;
+
                     let floating_size = move_.tile.floating_window_size;
                     let win = move_.tile.window_mut();
                     let mut size =
@@ -3986,11 +4158,8 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let workspace = if let Some(window) = window {
-            Some(
-                self.workspaces_mut()
-                    .find(|ws| ws.has_window(window))
-                    .unwrap(),
-            )
+            // A grab may still have a window that closed while it was dragged.
+            self.workspaces_mut().find(|ws| ws.has_window(window))
         } else {
             self.active_workspace_mut()
         };
@@ -4017,6 +4186,16 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
         if self.grid_move_guard() {
+            // Don't restore a minimized window if there's nothing to change.
+            let is_minimized_there = |ws: &Workspace<W>| {
+                ws.grid_focused_window_id().is_some_and(|id| {
+                    ws.has_minimized_window(&id) && ws.is_floating(&id) == floating
+                })
+            };
+            if window.is_none() && self.active_workspace().is_some_and(is_minimized_there) {
+                return;
+            }
+
             self.run_grid_window_action(window, |ws, window| {
                 ws.set_window_floating(window, floating)
             });
@@ -4107,6 +4286,18 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Whether the workspace at this index on the output is the active one of the layout.
+    ///
+    /// Without an index, that's the output's active workspace. An index past the end counts as the
+    /// last one.
+    fn is_active_workspace(&self, output: &Output, ws_idx: Option<usize>) -> bool {
+        self.active_monitor_ref().is_some_and(|mon| {
+            let last_idx = mon.workspaces.len() - 1;
+            mon.output == *output
+                && ws_idx.is_none_or(|idx| idx.min(last_idx) == mon.active_workspace_idx)
+        })
+    }
+
     pub fn move_to_output(
         &mut self,
         window: Option<&W::Id>,
@@ -4115,6 +4306,11 @@ impl<W: LayoutElement> Layout<W> {
         activate: ActivateWindow,
     ) {
         if window.is_none() {
+            // Check this before active_grid_overview_action(), which restores a minimized window.
+            if self.is_active_workspace(output, target_ws_idx) {
+                return;
+            }
+
             if let Some((ws_id, focus_id, window_visual_snapshots)) =
                 self.active_grid_overview_action()
             {
@@ -4130,22 +4326,25 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let source_grid = window.and_then(|window| self.grid_snapshot_for_window(window));
-        self.move_to_output_unchecked(window, output, target_ws_idx, activate);
-        if let Some((ws_id, focus, snapshots)) = source_grid {
+        let moved = self.move_to_output_unchecked(window, output, target_ws_idx, activate);
+
+        // If the window is there already, leave the grid and its focus alone.
+        if let Some((ws_id, focus, snapshots)) = source_grid.filter(|_| moved) {
             self.refresh_grid_workspace_after_action(ws_id, focus, true, snapshots);
         }
     }
 
+    /// Returns whether the window moved.
     fn move_to_output_unchecked(
         &mut self,
         window: Option<&W::Id>,
         output: &Output,
         target_ws_idx: Option<usize>,
         activate: ActivateWindow,
-    ) {
+    ) -> bool {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
-                return;
+                return false;
             }
         }
 
@@ -4179,12 +4378,12 @@ impl<W: LayoutElement> Layout<W> {
 
             let workspace_idx = target_ws_idx.unwrap_or(monitors[new_idx].active_workspace_idx);
             if mon_idx == new_idx && ws_idx == workspace_idx {
-                return;
+                return false;
             }
 
             let mon = &monitors[new_idx];
             if mon.workspaces.len() <= workspace_idx {
-                return;
+                return false;
             }
 
             let ws_id = mon.workspaces[workspace_idx].id();
@@ -4204,7 +4403,7 @@ impl<W: LayoutElement> Layout<W> {
 
             let ws = &mut mon.workspaces[ws_idx];
             let Some(window) = window.or_else(|| ws.active_window().map(|win| win.id())) else {
-                return;
+                return false;
             };
             let window = window.clone();
 
@@ -4240,6 +4439,10 @@ impl<W: LayoutElement> Layout<W> {
             if mon.workspace_switch.is_none() {
                 monitors[mon_idx].clean_up_workspaces();
             }
+
+            true
+        } else {
+            false
         }
     }
 
@@ -4249,6 +4452,12 @@ impl<W: LayoutElement> Layout<W> {
         target_ws_idx: Option<usize>,
         activate: bool,
     ) {
+        // Taking the column out of its workspace and putting it back would change its place and the
+        // view position.
+        if self.is_active_workspace(output, target_ws_idx) {
+            return;
+        }
+
         if let Some((ws_id, focus_id, window_visual_snapshots)) = self.active_grid_overview_action()
         {
             self.move_column_to_output_unchecked(output, target_ws_idx, activate);
@@ -4285,7 +4494,12 @@ impl<W: LayoutElement> Layout<W> {
             let ws = current.active_workspace();
 
             if ws.floating_is_active() {
-                self.move_to_output(None, output, None, ActivateWindow::Smart);
+                let activate = if activate {
+                    ActivateWindow::Smart
+                } else {
+                    ActivateWindow::No
+                };
+                self.move_to_output(None, output, target_ws_idx, activate);
                 return;
             }
 
@@ -4427,6 +4641,31 @@ impl<W: LayoutElement> Layout<W> {
                 return;
             }
         }
+    }
+
+    pub fn set_windowed_fullscreen(&mut self, id: &W::Id, fullscreen: bool) {
+        let (_, window) = self.windows().find(|(_, win)| win.id() == id).unwrap();
+
+        if window.is_pending_windowed_fullscreen() == fullscreen {
+            return;
+        }
+
+        if window.pending_sizing_mode().is_fullscreen() {
+            // Remove the real fullscreen.
+            for ws in self.workspaces_mut() {
+                if ws.has_window(id) {
+                    ws.set_fullscreen(id, false);
+                    break;
+                }
+            }
+        }
+
+        // This will switch is_pending_fullscreen() to false right away.
+        self.with_windows_mut(|window, _| {
+            if window.id() == id {
+                window.request_windowed_fullscreen(fullscreen);
+            }
+        });
     }
 
     pub fn toggle_windowed_fullscreen(&mut self, id: &W::Id) {
@@ -5372,18 +5611,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon.idx_of_ws(ws_id).unwrap(),
-                    InsertWorkspace::NewAt(ws_idx) => {
-                        if mon.options.layout.empty_workspace_above_first && ws_idx == 0 {
-                            // Reuse the top empty workspace.
-                            0
-                        } else if mon.workspaces.len() - 1 <= ws_idx {
-                            // Reuse the bottom empty workspace.
-                            mon.workspaces.len() - 1
-                        } else {
-                            mon.add_workspace_at(ws_idx);
-                            ws_idx
-                        }
-                    }
+                    InsertWorkspace::NewAt(ws_idx) => mon.add_or_reuse_empty_workspace_at(ws_idx),
                 };
                 let preserve_grid_move_animations =
                     matches!(position, InsertPosition::InColumn(..));
@@ -5568,6 +5796,13 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         move_.output == *output
+    }
+
+    pub fn interactive_move_is_moving(&self) -> bool {
+        matches!(
+            &self.interactive_move,
+            Some(InteractiveMoveState::Moving(_))
+        )
     }
 
     pub fn dnd_update(&mut self, output: Output, pointer_pos_within_output: Point<f64, Logical>) {
@@ -6590,14 +6825,16 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// Runs `action` on `window`'s workspace while the grid shows, then refreshes the grid. Without
-    /// a window, it acts on the window in the grid's focused cell, like the move binds.
+    /// a window, it acts on the window in the grid's focused cell, after restoring a minimized one.
     fn run_grid_window_action(
         &mut self,
         window: Option<&W::Id>,
         action: impl FnOnce(&mut Workspace<W>, Option<&W::Id>),
     ) {
         let Some(id) = window else {
-            self.run_active_grid_move_action(|this| {
+            // A window that stays minimized can't become the active one, so the action would be for
+            // another window.
+            self.run_active_grid_overview_action(|this| {
                 if let Some(ws) = this.active_workspace_mut() {
                     action(ws, None);
                 }

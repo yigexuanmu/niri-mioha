@@ -1,5 +1,8 @@
 //! Agent seat: a second seat for automation that runs alongside the user's.
 //!
+//! Actions can also use the user's own mouse and keyboard, for what a second seat can't reach; see
+//! the `user` module.
+//!
 //! The seat is created at startup, after the user's seat: GTK 3 ignores seats that appear later,
 //! and clients that only handle one seat pick the first one, which stays the user's. It has its own
 //! pointer, keyboard focus, popup grabs and clipboard, so clicking and typing through it doesn't
@@ -8,7 +11,11 @@
 //! global space, so actions don't depend on where the window is on screen.
 
 pub mod cursor;
+mod keys;
 mod receipt;
+mod script;
+mod takeover;
+mod user;
 
 use std::ffi::OsStr;
 use std::os::unix::net::UnixStream;
@@ -22,15 +29,19 @@ use niri_config::Config;
 use niri_ipc::agent::{AgentAction, AgentButton, AgentCapture, AgentInfo};
 use niri_ipc::{Reply, Response};
 use receipt::{Wait, Watch};
+use script::Subject;
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState};
-use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime};
+use smithay::backend::renderer::element::utils::{
+    Relocate, RelocateRenderElement, RescaleRenderElement,
+};
 use smithay::desktop::{
     find_popup_root_surface, PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, Window,
     WindowSurfaceType,
 };
-use smithay::input::keyboard::{xkb, FilterResult, Keycode, Keysym};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorIcon, Focus, MotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorIcon, Focus, MotionEvent, PointerHandle, RelativeMotionEvent,
+};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -41,8 +52,10 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource as _};
 use smithay::utils::{IsAlive, Physical, Point, Rectangle, Scale, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::get_role;
+use smithay::wayland::pointer_constraints::with_pointer_constraint;
 use smithay::wayland::shell::xdg::{PopupSurface, ToplevelSurface, XDG_POPUP_ROLE};
 use smithay::wayland::socket::ListeningSocketSource;
+use smithay::wayland::text_input::set_text_input_seat_redirect;
 
 use crate::cursor::XCursor;
 use crate::layout::LayoutElement as _;
@@ -51,7 +64,7 @@ use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::{
     encompassing_geo, render_to_vec, RenderCtx, RenderIntent, RenderTarget,
 };
-use crate::utils::spawning::spawn_with_env;
+use crate::utils::output_size;
 
 const SEAT_NAME: &str = "niri-agent";
 
@@ -61,10 +74,6 @@ const BTN_MIDDLE: u32 = 0x112;
 
 /// Logical pixels per wheel notch, for the discrete scroll value.
 const WHEEL_STEP: f64 = 15.;
-
-/// Range of keycodes that xkb keymaps can hold.
-const MIN_KEYCODE: u32 = 8;
-const MAX_KEYCODE: u32 = 255;
 
 /// Environment variable that tells which launch an agent app came from.
 const LAUNCH_ENV: &str = "NIRI_AGENT_LAUNCH";
@@ -82,9 +91,6 @@ const POPUP_SETTLE: Duration = Duration::from_millis(550);
 /// How often the agent cursor is redrawn while it animates.
 const CURSOR_TICK: Duration = Duration::from_millis(16);
 
-/// How long a launch waits for the app's first window.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Windows that the user's apps open this soon after an agent action don't take focus.
 const RECENT_ACTION: Duration = Duration::from_secs(5);
 
@@ -99,7 +105,13 @@ const HIDE_SEAT_FROM: &[&str] = &[
     // anyway.
     "fcitx5",
     "ibus-wayland",
+    // The X server has one pointer and one focus: the agent would drag them away from under the
+    // user. X11 apps launched for the agent get an X server of their own.
+    "xwayland-satellite",
 ];
+
+/// Executable names of clients whose windows are those of X11 apps, in lower case.
+const X11_SERVERS: &[&str] = &["xwayland-satellite", "xwayland"];
 
 pub struct AgentState {
     seat: Seat<State>,
@@ -123,6 +135,12 @@ pub struct AgentState {
     cursor_window: Option<WlSurface>,
     /// Whether the agent cursor redraw timer runs.
     cursor_timer: bool,
+    /// The user operating agent windows.
+    takeover: takeover::Takeover,
+    /// Actions being carried out.
+    scripts: script::Scripts,
+    /// The user's real mouse and keyboard, which actions can use too.
+    user_input: user::UserInput,
 }
 
 impl AgentState {
@@ -130,11 +148,24 @@ impl AgentState {
         seat_state: &mut SeatState<State>,
         display: &DisplayHandle,
         config: &Config,
+        user_seat: &Seat<State>,
     ) -> Self {
         let mut seat = seat_state.new_wl_seat_with_filter(display, SEAT_NAME, |client| {
             client
                 .get_data::<ClientState>()
                 .is_none_or(|data| data.agent_client || !data.hide_agent_seat)
+        });
+
+        // Agent apps type through the agent seat, which has no input method: the agent types
+        // without one, and input methods must not see it (see HIDE_SEAT_FROM). Their text inputs
+        // belong to the user's seat instead, so that the user's input method works in them while
+        // the user's keyboard focus is on them, which is when the user takes them over.
+        let user_seat = user_seat.clone();
+        set_text_input_seat_redirect(&seat, move |client| {
+            let agent_client = client
+                .get_data::<ClientState>()
+                .is_some_and(|data| data.agent_client);
+            agent_client.then(|| user_seat.clone())
         });
 
         // Same layout as the user's keyboard, so key combinations resolve the same way.
@@ -170,6 +201,9 @@ impl AgentState {
             recent_clients: Vec::new(),
             cursor_window: None,
             cursor_timer: false,
+            takeover: Default::default(),
+            scripts: Default::default(),
+            user_input: Default::default(),
         }
     }
 
@@ -200,6 +234,11 @@ impl AgentState {
         self.socket_name = Some(name);
     }
 
+    /// Name of the Wayland socket for apps launched for the agent.
+    pub fn socket_name(&self) -> Option<&str> {
+        self.socket_name.as_deref()
+    }
+
     pub fn is_agent_seat(&self, seat: &Seat<State>) -> bool {
         &self.seat == seat
     }
@@ -219,6 +258,21 @@ pub fn is_agent_surface(surface: &WlSurface) -> bool {
             .get_data::<ClientState>()
             .is_some_and(|data| data.agent_client)
     })
+}
+
+/// Whether a surface belongs to an X11 app.
+pub fn is_x11_surface(surface: &WlSurface) -> bool {
+    surface.client().is_some_and(|client| {
+        client
+            .get_data::<ClientState>()
+            .is_some_and(|data| data.x11)
+    })
+}
+
+/// Whether a newly connected client is an X server, or connects one to Wayland.
+pub fn is_x11_server(stream: &UnixStream) -> bool {
+    client_executable_name(stream)
+        .is_some_and(|name| X11_SERVERS.contains(&name.to_ascii_lowercase().as_str()))
 }
 
 /// Whether the agent seat should be hidden from a newly connected client.
@@ -254,22 +308,6 @@ fn client_executable_name(stream: &UnixStream) -> Option<String> {
     Some(name.trim_end_matches(" (deleted)").to_owned())
 }
 
-/// What a pointer action does once the pointer is at its point.
-enum PointerInput {
-    Click {
-        button: AgentButton,
-        count: u8,
-    },
-    Button {
-        button: AgentButton,
-        state: ButtonState,
-    },
-    Scroll {
-        dx: f64,
-        dy: f64,
-    },
-}
-
 struct Target {
     window: Window,
     toplevel: WlSurface,
@@ -298,166 +336,40 @@ impl State {
             return;
         }
 
-        let (id, device) = match &action {
-            AgentAction::Launch { command } => {
-                self.agent_launch(command.clone(), reply);
-                return;
-            }
+        match action {
+            AgentAction::Launch { command, timeout } => self.agent_launch(command, timeout, reply),
             AgentAction::Info { id } => {
-                let result = self.agent_info(*id).map(Response::AgentInfo);
+                let result = self.agent_info(id).map(Response::AgentInfo);
                 let _ = reply.try_send(result);
-                return;
             }
-            AgentAction::Capture { id, max_size, .. } => {
-                let wait = Wait::Capture {
-                    reply: reply.clone(),
-                    max_size: *max_size,
-                };
-                if let Err(err) = self.agent_wait(*id, wait) {
-                    let _ = reply.try_send(Err(err));
-                }
-                return;
-            }
-            AgentAction::Move { id, .. }
-            | AgentAction::Click { id, .. }
-            | AgentAction::Button { id, .. }
-            | AgentAction::Scroll { id, .. } => (*id, Device::Pointer),
-            AgentAction::Key { id, .. } | AgentAction::Type { id, .. } => (*id, Device::Keyboard),
-        };
-
-        let target = match self.agent_target(id, device) {
-            Ok(target) => target,
-            Err(err) => {
-                let _ = reply.try_send(Err(err));
-                return;
-            }
-        };
-        let before = self.agent_snapshot(id);
-
-        if let Some(client) = target.toplevel.client() {
-            let agent = self.agent();
-            agent.recent_clients.retain(|(c, _)| *c != client.id());
-            agent.recent_clients.push((client.id(), Instant::now()));
-        }
-
-        // Pointer actions first move the pointer; what they do at the destination may have to
-        // wait for the client to take in the pointer entering a new surface.
-        let (pos, pointer_input) = match action {
-            AgentAction::Launch { .. } | AgentAction::Capture { .. } | AgentAction::Info { .. } => {
-                unreachable!()
-            }
-            AgentAction::Move { x, y, .. } => ((x, y), None),
-            AgentAction::Click {
-                x,
-                y,
-                button,
-                count,
-                ..
-            } => ((x, y), Some(PointerInput::Click { button, count })),
-            AgentAction::Button {
-                x,
-                y,
-                button,
-                pressed,
+            AgentAction::Capture {
+                id,
+                output,
+                max_size,
                 ..
             } => {
-                let state = if pressed {
-                    ButtonState::Pressed
-                } else {
-                    ButtonState::Released
+                let subject = match (id, output) {
+                    (Some(id), None) => Ok(Subject::Window(id)),
+                    (None, Some(name)) => self.agent_output(&name).map(Subject::Output),
+                    _ => Err(String::from("give either a window or an output to capture")),
                 };
-                ((x, y), Some(PointerInput::Button { button, state }))
+                let wait = Wait::Capture {
+                    reply: reply.clone(),
+                    max_size,
+                };
+                if let Err(err) = subject.and_then(|subject| self.agent_wait(subject, wait)) {
+                    let _ = reply.try_send(Err(err));
+                }
             }
-            AgentAction::Scroll { x, y, dx, dy, .. } => {
-                ((x, y), Some(PointerInput::Scroll { dx, dy }))
-            }
-            AgentAction::Key { keys, .. } => {
-                let result = self.agent_key(&target, &keys);
-                self.agent_finish(id, &target, None, before, result, reply);
-                return;
-            }
-            AgentAction::Type { text, .. } => {
-                self.agent_type(&target, &text);
-                self.agent_finish(id, &target, None, before, Ok(()), reply);
-                return;
-            }
-        };
-
-        let entered = self.agent_pointer_move(&target, Point::from(pos));
-
-        // A click also moves the keyboard focus. Do that now rather than together with the press.
-        let presses = matches!(
-            pointer_input,
-            Some(PointerInput::Click { .. })
-                | Some(PointerInput::Button {
-                    state: ButtonState::Pressed,
-                    ..
-                })
-        );
-        let focused = presses && self.agent_focus(&target);
-
-        // GTK 3 drops a button press that comes in the same batch as the second seat's pointer
-        // entering one of its windows, or its keyboard focus arriving, as with the first click in
-        // a dialog that just opened. Give the client a moment, then move again in place so that
-        // the press comes with a motion like a normal click.
-        let mut delay = (entered || focused).then_some(ENTER_DELAY);
-        // A click in a menu that just opened needs to wait until the menu takes clicks.
-        if presses && self.agent_popup_grab_on(&target.toplevel) {
-            let since = self.agent().popup_grab_since.elapsed();
-            if let Some(left) = POPUP_SETTLE.checked_sub(since) {
-                delay = Some(delay.map_or(left, |d| d.max(left)));
-            }
-        }
-
-        match pointer_input {
-            Some(input) if delay.is_some() => {
-                let mut pending = Some((target, input, before, reply));
-                self.niri
-                    .event_loop
-                    .insert_source(Timer::from_duration(delay.unwrap()), move |_, _, state| {
-                        if let Some((target, input, before, reply)) = pending.take() {
-                            state.agent_pointer_move(&target, Point::from(pos));
-                            state.agent_finish(id, &target, Some(input), before, Ok(()), reply);
-                        }
-                        TimeoutAction::Drop
-                    })
-                    .unwrap();
-            }
-            input => self.agent_finish(id, &target, input, before, Ok(()), reply),
+            action => self.agent_input_action(action, reply),
         }
     }
 
-    /// Delivers the rest of an action, then replies with a receipt once the window settles.
-    fn agent_finish(
-        &mut self,
-        id: u64,
-        target: &Target,
-        input: Option<PointerInput>,
-        before: Option<receipt::Snapshot>,
-        result: Result<(), String>,
-        reply: Sender<Reply>,
-    ) {
-        match input {
-            None => (),
-            Some(PointerInput::Click { button, count }) => {
-                for _ in 0..count.max(1) {
-                    self.agent_button(target, button, ButtonState::Pressed);
-                    self.agent_button(target, button, ButtonState::Released);
-                }
-            }
-            Some(PointerInput::Button { button, state }) => {
-                self.agent_button(target, button, state);
-            }
-            Some(PointerInput::Scroll { dx, dy }) => self.agent_scroll(dx, dy),
-        }
-
-        let wait = Wait::Receipt {
-            before,
-            reply: reply.clone(),
-        };
-        if let Err(err) = result.and_then(|()| self.agent_wait(id, wait)) {
-            let _ = reply.try_send(Err(err));
-        }
+    fn agent_output(&self, name: &str) -> Result<Output, String> {
+        self.niri
+            .output_by_name_match(name)
+            .cloned()
+            .ok_or_else(|| format!("output {name:?} was not found"))
     }
 
     /// Whether a newly mapped window comes from the agent and must not take the user's focus.
@@ -467,7 +379,8 @@ impl State {
     pub fn agent_opened(&mut self, toplevel: &ToplevelSurface) -> bool {
         let surface = toplevel.wl_surface();
         if is_agent_surface(surface) {
-            return true;
+            // Dialogs of an agent app that the user operates come up as usual.
+            return !self.agent_user_operates(surface);
         }
 
         let Some(agent) = &mut self.niri.agent else {
@@ -482,7 +395,7 @@ impl State {
         agent.recent_clients.iter().any(|(c, _)| *c == client.id())
     }
 
-    fn agent_launch(&mut self, command: Vec<String>, reply: Sender<Reply>) {
+    fn agent_launch(&mut self, command: Vec<String>, timeout: u64, reply: Sender<Reply>) {
         let agent = self.agent();
         let Some(socket_name) = agent.socket_name.clone() else {
             let err = String::from("niri has no agent Wayland socket");
@@ -490,6 +403,10 @@ impl State {
             return;
         };
 
+        let display = self.niri.agent_satellite.as_ref();
+        let display = display.map(|satellite| satellite.display_name().to_owned());
+
+        let agent = self.agent();
         let id = agent.next_launch_id;
         agent.next_launch_id += 1;
         agent.launches.push((id, reply));
@@ -497,35 +414,38 @@ impl State {
         let env = vec![
             (String::from("WAYLAND_DISPLAY"), Some(socket_name)),
             (String::from(LAUNCH_ENV), Some(id.to_string())),
-            // X11 apps would go through Xwayland and the user's seat.
-            (String::from("DISPLAY"), None),
+            // The user's Xwayland would take X11 apps to the user's seat; the agent has its own.
+            (String::from("DISPLAY"), display),
             (
                 String::from("ELECTRON_OZONE_PLATFORM_HINT"),
                 Some(String::from("wayland")),
             ),
             (
                 String::from("QT_QPA_PLATFORM"),
-                Some(String::from("wayland")),
+                Some(String::from("wayland;xcb")),
             ),
             (
                 String::from("SDL_VIDEODRIVER"),
-                Some(String::from("wayland")),
+                Some(String::from("wayland,x11")),
             ),
             // Agent apps shouldn't drive niri.
             (String::from("NIRI_SOCKET"), None),
         ];
-        spawn_with_env(command, None, env);
+        self.spawner.spawn_with_env(command, None, env);
+
+        let timeout = Duration::from_secs(timeout);
 
         self.niri
             .event_loop
-            .insert_source(Timer::from_duration(LAUNCH_TIMEOUT), move |_, _, state| {
+            .insert_source(Timer::from_duration(timeout), move |_, _, state| {
                 let agent = state.agent();
                 if let Some(idx) = agent.launches.iter().position(|(i, _)| *i == id) {
                     let (_, reply) = agent.launches.remove(idx);
                     let err = format!(
                         "no window appeared within {} s; if the app hands off to an \
-                         instance that's already running, give it a separate profile",
-                        LAUNCH_TIMEOUT.as_secs()
+                         instance that's already running, give it a separate profile; if it's \
+                         just slow to start, use a longer --timeout",
+                        timeout.as_secs()
                     );
                     let _ = reply.try_send(Err(err));
                 }
@@ -590,11 +510,16 @@ impl State {
         self.agent().seat.clone()
     }
 
-    fn agent_target(&mut self, id: u64, device: Device) -> Result<Target, String> {
+    /// Finds the window, and checks that its app listens to the agent's `device`.
+    fn agent_target(&mut self, id: u64, device: Option<Device>) -> Result<Target, String> {
         let mapped = self.agent_mapped(id)?;
         let target = Target {
             window: mapped.window.clone(),
             toplevel: mapped.toplevel().wl_surface().clone(),
+        };
+
+        let Some(device) = device else {
+            return Ok(target);
         };
 
         // Clients that only handle one seat never bind the agent's pointer or keyboard; input sent
@@ -621,8 +546,14 @@ impl State {
                 Device::Pointer => "pointer",
                 Device::Keyboard => "keyboard",
             };
+            let reason = if is_x11_surface(&target.toplevel) {
+                "X11 apps share one pointer and focus"
+            } else {
+                "its app only handles one seat"
+            };
             return Err(format!(
-                "window {id} doesn't listen to the agent {device}: its app only handles one seat"
+                "window {id} doesn't listen to the agent {device}: {reason}; launch the app for \
+                 the agent, or use the user's own mouse and keyboard with --user"
             ));
         }
 
@@ -640,6 +571,7 @@ impl State {
         let seat = self.agent_seat();
         let pointer = seat.get_pointer().unwrap();
         let previous = pointer.current_focus();
+        let previous_location = pointer.current_location();
 
         // The agent pointer uses the window's buffer coordinates as its global space.
         let location = pos + target.window.geometry().loc.to_f64();
@@ -648,22 +580,113 @@ impl State {
             .surface_under(location, WindowSurfaceType::ALL)
             .map(|(surface, surface_loc)| (surface, surface_loc.to_f64()));
 
-        pointer.motion(
-            self,
-            under,
-            &MotionEvent {
-                location,
-                serial: SERIAL_COUNTER.next_serial(),
-                time: InputTime::now(),
-            },
-        );
+        let time = InputTime::now();
+        // After a menu closed, the first motion only ends its grab and leaves the pointer in place.
+        for _ in 0..2 {
+            pointer.motion(
+                self,
+                under.clone(),
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            if pointer.current_location() == location {
+                break;
+            }
+        }
+        // Games look at how far the mouse moved rather than at where it is.
+        if previous.is_some() && pointer.current_focus() == previous {
+            let delta = location - previous_location;
+            pointer.relative_motion(
+                self,
+                under,
+                &RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: delta,
+                    time,
+                },
+            );
+        }
         pointer.frame(self);
+        self.agent_activate_constraint();
 
         self.agent_update_cursor(&target.toplevel, |cursor| cursor.move_to(pos));
 
         // Entering popups is part of using menus, where clicks have always worked right away.
         let focus = pointer.current_focus();
         focus != previous && focus.is_some_and(|surface| get_role(&surface) != Some(XDG_POPUP_ROLE))
+    }
+
+    /// Moves the agent pointer by a distance, if it's in the target window.
+    fn agent_pointer_move_by(
+        &mut self,
+        target: &Target,
+        delta: Point<f64, smithay::utils::Logical>,
+    ) -> bool {
+        let pointer = self.agent_seat().get_pointer().unwrap();
+        let Some(focus) = pointer.current_focus() else {
+            return false;
+        };
+        if self.niri.find_root_shell_surface(&focus) != target.toplevel {
+            return false;
+        }
+
+        if !user::is_pointer_locked(&focus, &pointer) {
+            let location = pointer.current_location() + delta;
+            let size = target.window.geometry().size.to_f64();
+            let pos = location - target.window.geometry().loc.to_f64();
+            let pos = Point::from((pos.x.clamp(0., size.w - 1.), pos.y.clamp(0., size.h - 1.)));
+            self.agent_pointer_move(target, pos);
+            return true;
+        }
+
+        let event = RelativeMotionEvent {
+            delta,
+            delta_unaccel: delta,
+            time: InputTime::now(),
+        };
+        let origin = Point::from((0., 0.));
+        pointer.relative_motion(self, Some((focus, origin)), &event);
+        pointer.frame(self);
+        true
+    }
+
+    /// Whether the app holds the agent pointer in place in the target window.
+    fn agent_pointer_locked(&mut self, target: &Target) -> bool {
+        let pointer = self.agent_seat().get_pointer().unwrap();
+        pointer.current_focus().is_some_and(|focus| {
+            user::is_pointer_locked(&focus, &pointer)
+                && self.niri.find_root_shell_surface(&focus) == target.toplevel
+        })
+    }
+
+    /// Lets the app under the agent pointer lock or confine it, if it asked to.
+    fn agent_activate_constraint(&mut self) {
+        let pointer = self.agent_seat().get_pointer().unwrap();
+        let Some(focus) = pointer.current_focus() else {
+            return;
+        };
+        with_pointer_constraint(&focus, &pointer, |constraint| {
+            if let Some(constraint) = constraint.filter(|constraint| !constraint.is_active()) {
+                constraint.activate();
+            }
+        });
+    }
+
+    /// Handles an app asking to lock or confine the agent pointer.
+    ///
+    /// Returns `false` if `pointer` is not the agent's.
+    pub fn agent_new_constraint(&mut self, pointer: &PointerHandle<State>) -> bool {
+        let Some(agent) = &self.niri.agent else {
+            return false;
+        };
+        if agent.seat.get_pointer().as_ref() != Some(pointer) {
+            return false;
+        }
+        self.agent_activate_constraint();
+        true
     }
 
     /// Shows the agent cursor on the window, moving it off the window it was on before.
@@ -771,11 +794,7 @@ impl State {
             self.agent_update_cursor(&target.toplevel, AgentCursor::click);
         }
 
-        let button = match button {
-            AgentButton::Left => BTN_LEFT,
-            AgentButton::Right => BTN_RIGHT,
-            AgentButton::Middle => BTN_MIDDLE,
-        };
+        let button = button_code(button);
         pointer.button(
             self,
             &ButtonEvent {
@@ -801,121 +820,6 @@ impl State {
         }
         pointer.axis(self, frame);
         pointer.frame(self);
-    }
-
-    fn agent_key(&mut self, target: &Target, keys: &str) -> Result<(), String> {
-        let syms = parse_keys(keys)?;
-
-        let seat = self.agent_seat();
-        let keyboard = seat.get_keyboard().unwrap();
-        let codes = syms
-            .iter()
-            .map(|sym| {
-                keyboard.keycode_for_keysym(*sym).ok_or_else(|| {
-                    format!(
-                        "key {} is not on the keyboard layout",
-                        xkb::keysym_get_name(*sym)
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        self.agent_focus(target);
-
-        let input = |state: &mut State, code, key_state| {
-            keyboard.input(
-                state,
-                code,
-                key_state,
-                SERIAL_COUNTER.next_serial(),
-                InputTime::now(),
-                |_, _, _| FilterResult::<()>::Forward,
-            );
-        };
-        for code in &codes {
-            input(self, *code, KeyState::Pressed);
-        }
-        for code in codes.iter().rev() {
-            input(self, *code, KeyState::Released);
-        }
-
-        Ok(())
-    }
-
-    fn agent_type(&mut self, target: &Target, text: &str) {
-        let syms: Vec<Keysym> = text
-            .chars()
-            .map(|c| match c {
-                '\n' => Keysym::Return,
-                '\t' => Keysym::Tab,
-                c => xkb::utf32_to_keysym(c as u32),
-            })
-            .filter(|sym| *sym != Keysym::NoSymbol)
-            .collect();
-
-        self.agent_focus(target);
-
-        // Type through a temporary keymap that puts the text's keysyms on keycodes that the
-        // regular layout leaves empty. GTK matches shortcuts by keycode against the regular layout
-        // too, so reusing ordinary keycodes would turn some letters into F1, F11 or Delete.
-        let seat = self.agent_seat();
-        let keyboard = seat.get_keyboard().unwrap();
-        let (original, free) = keyboard.with_xkb_state(self, |context| {
-            let xkb = context.xkb().lock().unwrap();
-            let free: Vec<Keycode> = (MIN_KEYCODE..=MAX_KEYCODE)
-                .map(Keycode::new)
-                .filter(|code| {
-                    xkb.layouts()
-                        .all(|layout| xkb.raw_syms_for_key_in_layout(*code, layout).is_empty())
-                })
-                .collect();
-            (xkb.keymap_as_string(), free)
-        });
-        if free.is_empty() {
-            warn!("no free keycodes to type with");
-            return;
-        }
-
-        let mut rest = &syms[..];
-        while !rest.is_empty() {
-            // Take as much text as has at most one keysym per free keycode.
-            let mut distinct: Vec<Keysym> = Vec::new();
-            let mut len = 0;
-            for sym in rest {
-                if !distinct.contains(sym) {
-                    if distinct.len() == free.len() {
-                        break;
-                    }
-                    distinct.push(*sym);
-                }
-                len += 1;
-            }
-            let (chunk, tail) = rest.split_at(len);
-            rest = tail;
-
-            let keymap = injection_keymap(&distinct, &free);
-            if let Err(err) = keyboard.set_keymap_from_string(self, keymap) {
-                warn!("error setting the agent typing keymap: {err:?}");
-                break;
-            }
-            for sym in chunk {
-                let idx = distinct.iter().position(|s| s == sym).unwrap();
-                for state in [KeyState::Pressed, KeyState::Released] {
-                    keyboard.input(
-                        self,
-                        free[idx],
-                        state,
-                        SERIAL_COUNTER.next_serial(),
-                        InputTime::now(),
-                        |_, _, _| FilterResult::<()>::Forward,
-                    );
-                }
-            }
-        }
-
-        if let Err(err) = keyboard.set_keymap_from_string(self, original) {
-            warn!("error restoring the agent keymap: {err:?}");
-        }
     }
 
     /// Gives agent keyboard focus to the target window, unless one of its popups holds it.
@@ -1018,18 +922,26 @@ impl State {
         true
     }
 
-    /// Renders the window with its popups and replies with the PNG from a thread.
+    /// Renders the window with its popups, or the output, and replies with the PNG from a thread.
     fn agent_capture(
         &mut self,
-        id: u64,
+        subject: &Subject,
         max_size: Option<u32>,
         reply: Sender<Reply>,
     ) -> Result<(), String> {
         // Render smaller rather than downscaling the image afterwards.
-        let mut scale = self.agent_window_scale(id);
+        let (mut scale, size) = match subject {
+            Subject::Window(id) => {
+                let bbox = self.agent_mapped(*id)?.window.bbox_with_popups();
+                (self.agent_window_scale(*id), bbox.size)
+            }
+            Subject::Output(output) => (
+                output.current_scale().fractional_scale(),
+                output_size(output).to_i32_round(),
+            ),
+        };
         if let Some(max_size) = max_size {
-            let bbox = self.agent_mapped(id)?.window.bbox_with_popups();
-            let longest = f64::from(bbox.size.w.max(bbox.size.h).max(1));
+            let longest = f64::from(size.w.max(size.h).max(1));
             scale = scale.min(f64::from(max_size.max(1)) / longest);
         }
 
@@ -1037,7 +949,10 @@ impl State {
             area: geo,
             pixels,
             scale,
-        } = self.agent_render(id, false, Some(scale))?;
+        } = match subject {
+            Subject::Window(id) => self.agent_render(*id, false, Some(scale))?,
+            Subject::Output(output) => self.agent_render_output(output, scale)?,
+        };
 
         let origin = geo.loc.to_f64().to_logical(scale);
         let scale = scale.x;
@@ -1152,6 +1067,59 @@ impl State {
     }
 }
 
+impl State {
+    /// Renders the output to RGBA pixels, without the user's cursor.
+    fn agent_render_output(&mut self, output: &Output, scale: f64) -> Result<Rendered, String> {
+        if !self.niri.output_exists(output) {
+            return Err(format!("output {} is gone", output.name()));
+        }
+        if self.niri.is_locked() {
+            return Err(String::from("the session is locked"));
+        }
+
+        let output_scale = output.current_scale().fractional_scale();
+        let size = output_size(output).to_physical_precise_round(scale);
+        let niri = &self.niri;
+        let result = self.backend.with_primary_renderer(|renderer| {
+            let ctx = RenderCtx {
+                renderer,
+                target: RenderTarget::ScreenCapture,
+                intent: RenderIntent::Normal,
+                xray: None,
+            };
+            let elements = niri.render_to_vec(ctx, output, false);
+            let elements = elements.iter().rev().map(|elem| {
+                RescaleRenderElement::from_element(elem, Point::from((0, 0)), scale / output_scale)
+            });
+            render_to_vec(
+                renderer,
+                size,
+                Scale::from(output_scale),
+                Transform::Normal,
+                Fourcc::Abgr8888,
+                elements,
+            )
+        });
+        let pixels = result
+            .ok_or_else(|| String::from("primary renderer is not available"))?
+            .map_err(|err| format!("error rendering output: {err:?}"))?;
+
+        Ok(Rendered {
+            area: Rectangle::from_size(size),
+            pixels,
+            scale: Scale::from(scale),
+        })
+    }
+}
+
+fn button_code(button: AgentButton) -> u32 {
+    match button {
+        AgentButton::Left => BTN_LEFT,
+        AgentButton::Right => BTN_RIGHT,
+        AgentButton::Middle => BTN_MIDDLE,
+    }
+}
+
 /// Encodes a capture as PNG, favoring speed: the image is read once, right away.
 fn write_capture_png(
     w: impl std::io::Write,
@@ -1165,92 +1133,4 @@ fn write_capture_png(
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header()?;
     writer.write_image_data(pixels)
-}
-
-/// A keymap with each keysym on its own keycode at the base level, so no modifiers are needed.
-fn injection_keymap(syms: &[Keysym], codes: &[Keycode]) -> String {
-    let mut keycodes = String::new();
-    let mut symbols = String::new();
-    for (sym, code) in syms.iter().zip(codes) {
-        let code = code.raw();
-        keycodes.push_str(&format!("    <K{code}> = {code};\n"));
-        symbols.push_str(&format!(
-            "    key <K{code}> {{ [ {} ] }};\n",
-            xkb::keysym_get_name(*sym)
-        ));
-    }
-    format!(
-        "xkb_keymap {{\n\
-         xkb_keycodes \"agent\" {{\n    minimum = {MIN_KEYCODE};\n    maximum = {MAX_KEYCODE};\n{keycodes}}};\n\
-         xkb_types \"agent\" {{ include \"complete\" }};\n\
-         xkb_compatibility \"agent\" {{ include \"complete\" }};\n\
-         xkb_symbols \"agent\" {{\n{symbols}}};\n\
-         }};\n"
-    )
-}
-
-/// Parses a combination like `ctrl+shift+t` into keysyms, modifiers first.
-fn parse_keys(keys: &str) -> Result<Vec<Keysym>, String> {
-    let mut parts: Vec<&str> = keys.split('+').map(str::trim).collect();
-    // Allow "ctrl+plus" style as well as a literal trailing "+": "ctrl++".
-    if keys.ends_with("++") {
-        parts.pop();
-        parts.pop();
-        parts.push("+");
-    }
-    let (key, mods) = parts
-        .split_last()
-        .filter(|(key, _)| !key.is_empty())
-        .ok_or_else(|| format!("no key in {keys:?}"))?;
-
-    let mut syms = Vec::new();
-    for name in mods {
-        let sym = match name.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => Keysym::Control_L,
-            "shift" => Keysym::Shift_L,
-            "alt" => Keysym::Alt_L,
-            "super" | "mod4" | "logo" | "win" => Keysym::Super_L,
-            _ => return Err(format!("unknown modifier {name:?} in {keys:?}")),
-        };
-        syms.push(sym);
-    }
-
-    let mut sym = xkb::keysym_from_name(key, xkb::KEYSYM_NO_FLAGS);
-    if sym == Keysym::NoSymbol {
-        sym = xkb::keysym_from_name(key, xkb::KEYSYM_CASE_INSENSITIVE);
-    }
-    if sym == Keysym::NoSymbol {
-        let mut chars = key.chars();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
-            sym = xkb::utf32_to_keysym(c as u32);
-        }
-    }
-    if sym == Keysym::NoSymbol {
-        return Err(format!("unknown key {key:?} in {keys:?}"));
-    }
-    syms.push(sym);
-
-    Ok(syms)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_key_combinations() {
-        assert_eq!(parse_keys("Return").unwrap(), [Keysym::Return]);
-        assert_eq!(parse_keys("return").unwrap(), [Keysym::Return]);
-        assert_eq!(
-            parse_keys("ctrl+shift+t").unwrap(),
-            [Keysym::Control_L, Keysym::Shift_L, Keysym::t]
-        );
-        assert_eq!(
-            parse_keys("ctrl++").unwrap(),
-            [Keysym::Control_L, Keysym::plus]
-        );
-        assert_eq!(parse_keys("alt+F4").unwrap(), [Keysym::Alt_L, Keysym::F4]);
-        assert!(parse_keys("hyper+a").is_err());
-        assert!(parse_keys("ctrl+").is_err());
-    }
 }

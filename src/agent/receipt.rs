@@ -4,6 +4,7 @@
 //! the client presents its response promptly instead of at the ~1 Hz fallback rate. Outside of
 //! these short waits, agent windows are throttled like any other off-screen window.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +24,8 @@ use smithay::wayland::shell::xdg::{
 };
 use smithay::wayland::shell::PingError;
 
+use super::is_x11_surface;
+use super::script::Subject;
 use crate::niri::State;
 use crate::utils::{get_monotonic_time, with_toplevel_role};
 use crate::window::Mapped;
@@ -53,6 +56,17 @@ const RECEIPT_LIMITS: Limits = Limits {
     max: Duration::from_secs(2),
 };
 
+/// After an input action on a window that kept drawing before it already, like a game or a video:
+/// waiting longer won't get it to settle.
+const DRAWING_LIMITS: Limits = Limits {
+    max: Duration::from_millis(500),
+    ..RECEIPT_LIMITS
+};
+
+/// A window that has drawn for this long, without gaps longer than [`DRAWING_GAP`], keeps drawing.
+const DRAWING_TIME: Duration = Duration::from_secs(1);
+const DRAWING_GAP: Duration = Duration::from_millis(250);
+
 /// Longest wait for a client that's busy: it hasn't answered a ping since the action, or it's
 /// setting up a window it just created. Building a dialog can block an app for over a second.
 const BUSY_MAX: Duration = Duration::from_secs(5);
@@ -75,27 +89,67 @@ pub(super) enum Wait {
     },
     Receipt {
         before: Option<Snapshot>,
+        /// Whether the action went through the user's own devices.
+        user: bool,
         reply: Sender<Reply>,
     },
 }
 
+/// Since when a window has been drawing without a pause, and when it last did.
+#[derive(Default)]
+struct Drawing(Cell<Option<(Instant, Instant)>>);
+
+impl Drawing {
+    fn note(&self, now: Instant) {
+        let since = match self.0.get() {
+            Some((since, last)) if now - last < DRAWING_GAP => since,
+            _ => now,
+        };
+        self.0.set(Some((since, now)));
+    }
+
+    fn is_continuous(&self, now: Instant) -> bool {
+        self.0
+            .get()
+            .is_some_and(|(since, last)| now - last < DRAWING_GAP && last - since >= DRAWING_TIME)
+    }
+}
+
+/// Whether a window keeps drawing, like a game or a video.
+fn keeps_drawing(toplevel: &WlSurface) -> bool {
+    with_states(toplevel, |states| {
+        states
+            .data_map
+            .get::<Drawing>()
+            .is_some_and(|drawing| drawing.is_continuous(Instant::now()))
+    })
+}
+
 pub(super) struct Watch {
     id: u64,
-    window_id: u64,
-    client: ClientId,
+    subject: Subject,
+    source: Source,
     start: Instant,
     last_tick: Instant,
     last_commit: Option<Instant>,
     limits: &'static Limits,
     wait: Wait,
     /// The window's xdg_wm_base, for pinging the client.
-    shell: ShellClient,
+    shell: Option<ShellClient>,
     /// When the ping awaiting its pong was sent.
     ping_sent: Option<Instant>,
     /// When the last answered ping was sent.
     answered: Option<Instant>,
     /// Toplevels of the client that were waiting for their first commit before the action.
     unmapped_before: HashSet<ObjectId>,
+}
+
+/// Whose new frames count as a response to the action.
+enum Source {
+    Client(ClientId),
+    /// Only this window: the windows of all X11 apps come from the same client.
+    Window(WlSurface),
+    Any,
 }
 
 /// State of the target window and its surroundings, to compare against after an action.
@@ -110,19 +164,40 @@ pub(super) struct Snapshot {
 
 impl State {
     /// Waits for the window to settle, then replies with a capture or a receipt.
-    pub(super) fn agent_wait(&mut self, window_id: u64, wait: Wait) -> Result<(), String> {
-        let mapped = self.agent_mapped(window_id)?;
-        let client = mapped
-            .toplevel()
-            .wl_surface()
-            .client()
-            .ok_or_else(|| format!("window {window_id} has no client"))?
-            .id();
-        let shell = mapped.toplevel().client();
-        let unmapped_before = self.agent_unmapped_of(&client);
+    pub(super) fn agent_wait(&mut self, subject: Subject, wait: Wait) -> Result<(), String> {
+        let mut drawing = false;
+        let (source, shell) = match &subject {
+            Subject::Window(id) => {
+                let mapped = self.agent_mapped(*id)?;
+                let surface = mapped.toplevel().wl_surface();
+                drawing = keeps_drawing(surface);
+                let source = if is_x11_surface(surface) {
+                    Source::Window(surface.clone())
+                } else {
+                    let client = surface.client();
+                    let client = client.ok_or_else(|| format!("window {id} has no client"))?;
+                    Source::Client(client.id())
+                };
+                (source, Some(mapped.toplevel().client()))
+            }
+            Subject::Output(_) => {
+                // What the user's pointer or keyboard is on responds, and the rest of the screen
+                // has nothing to do with it.
+                let pointer = self.niri.pointer_contents.surface.as_ref();
+                let focus = self.niri.seat.get_keyboard().unwrap().current_focus();
+                let client = pointer
+                    .map(|(surface, _)| surface.clone())
+                    .or(focus)
+                    .and_then(|surface| surface.client());
+                let source = client.map_or(Source::Any, |client| Source::Client(client.id()));
+                (source, None)
+            }
+        };
+        let unmapped_before = self.agent_unmapped_of(&source);
 
         let limits = match wait {
             Wait::Capture { .. } => &CAPTURE_LIMITS,
+            Wait::Receipt { .. } if drawing => &DRAWING_LIMITS,
             Wait::Receipt { .. } => &RECEIPT_LIMITS,
         };
 
@@ -131,8 +206,8 @@ impl State {
         agent.next_watch_id += 1;
         agent.watches.push(Watch {
             id,
-            window_id,
-            client,
+            subject: subject.clone(),
+            source,
             start: Instant::now(),
             last_tick: Instant::now(),
             last_commit: None,
@@ -144,7 +219,7 @@ impl State {
             unmapped_before,
         });
 
-        self.agent_send_frame(window_id);
+        self.agent_send_frame(&subject);
         self.niri
             .event_loop
             .insert_source(Timer::from_duration(TICK), move |_, _, state| {
@@ -156,10 +231,18 @@ impl State {
     }
 
     /// Notes new frames of clients that agent actions are waiting for.
+    ///
+    /// Call this when the root surface of `surface` is up to date.
     pub fn agent_on_commit(&mut self, surface: &WlSurface) {
         let Some(agent) = &mut self.niri.agent else {
             return;
         };
+        let now = Instant::now();
+        if let Some(root) = self.niri.root_surface.get(surface) {
+            with_states(root, |states| {
+                states.data_map.get_or_insert(Drawing::default).note(now)
+            });
+        }
         if agent.watches.is_empty() {
             return;
         }
@@ -168,9 +251,14 @@ impl State {
             return;
         };
         let client = client.id();
-        let now = Instant::now();
-        for watch in &mut agent.watches {
-            if watch.client == client {
+        let window = self.niri.find_root_shell_surface(surface);
+        for watch in &mut self.agent().watches {
+            let counts = match &watch.source {
+                Source::Client(id) => *id == client,
+                Source::Window(surface) => *surface == window,
+                Source::Any => true,
+            };
+            if counts {
                 watch.last_commit = Some(now);
             }
         }
@@ -182,7 +270,7 @@ impl State {
             return;
         };
         for watch in &mut agent.watches {
-            if &watch.shell == shell {
+            if watch.shell.as_ref() == Some(shell) {
                 if let Some(sent) = watch.ping_sent.take() {
                     watch.answered = Some(sent);
                 }
@@ -190,12 +278,17 @@ impl State {
         }
     }
 
-    /// Toplevels of a client that haven't had their first commit with a buffer yet.
-    fn agent_unmapped_of(&self, client: &ClientId) -> HashSet<ObjectId> {
+    /// Toplevels from a source that haven't had their first commit with a buffer yet.
+    fn agent_unmapped_of(&self, source: &Source) -> HashSet<ObjectId> {
+        let client = match source {
+            Source::Client(client) => Some(client.clone()),
+            Source::Window(surface) => surface.client().map(|client| client.id()),
+            Source::Any => None,
+        };
         self.niri
             .unmapped_windows
             .keys()
-            .filter(|surface| surface.client().is_some_and(|c| &c.id() == client))
+            .filter(|surface| surface.client().is_some_and(|c| Some(c.id()) == client))
             .map(|surface| surface.id())
             .collect()
     }
@@ -208,23 +301,23 @@ impl State {
             return false;
         }
 
-        if watch.ping_sent.is_none() {
-            match watch.shell.send_ping(SERIAL_COUNTER.next_serial()) {
+        if let Some(shell) = watch.shell.as_ref().filter(|_| watch.ping_sent.is_none()) {
+            match shell.send_ping(SERIAL_COUNTER.next_serial()) {
                 Ok(()) | Err(PingError::PingAlreadyPending(_)) => watch.ping_sent = Some(now),
                 // Nothing to wait for.
                 Err(PingError::DeadSurface) => watch.answered = Some(now),
             }
         }
-        let responsive = watch
-            .answered
-            .is_some_and(|sent| sent >= watch.start + RESPONSIVE_AFTER);
+        let responsive = watch.shell.is_none()
+            || watch
+                .answered
+                .is_some_and(|sent| sent >= watch.start + RESPONSIVE_AFTER);
 
-        let client = watch.client.clone();
-        let before = watch.unmapped_before.clone();
+        let watch = &self.niri.agent.as_ref().unwrap().watches[idx];
         let opening = self
-            .agent_unmapped_of(&client)
+            .agent_unmapped_of(&watch.source)
             .iter()
-            .any(|surface| !before.contains(surface));
+            .any(|surface| !watch.unmapped_before.contains(surface));
 
         !responsive || opening
     }
@@ -259,21 +352,25 @@ impl State {
         // longer, as it's about to show something.
         let max = if busy { BUSY_MAX } else { limits.max };
         if !settled && elapsed < max {
-            let window_id = watch.window_id;
-            self.agent_send_frame(window_id);
+            let subject = watch.subject.clone();
+            self.agent_send_frame(&subject);
             return TimeoutAction::ToDuration(TICK);
         }
 
         let watch = agent.watches.swap_remove(idx);
         match watch.wait {
             Wait::Capture { reply, max_size } => {
-                if let Err(err) = self.agent_capture(watch.window_id, max_size, reply.clone()) {
+                if let Err(err) = self.agent_capture(&watch.subject, max_size, reply.clone()) {
                     let _ = reply.try_send(Err(err));
                 }
             }
-            Wait::Receipt { before, reply } => {
+            Wait::Receipt {
+                before,
+                user,
+                reply,
+            } => {
                 let (mut receipt, images) =
-                    self.agent_receipt(watch.window_id, before, settled, elapsed);
+                    self.agent_receipt(&watch.subject, user, before, settled, elapsed);
                 match images {
                     // Comparing the images takes a few milliseconds on big windows; keep it off
                     // the compositor's thread.
@@ -294,7 +391,10 @@ impl State {
     }
 
     /// Sends frame callbacks to the window even if it's off-screen.
-    fn agent_send_frame(&mut self, window_id: u64) {
+    fn agent_send_frame(&mut self, subject: &Subject) {
+        let Subject::Window(window_id) = *subject else {
+            return;
+        };
         let time = get_monotonic_time();
         let fallback = self.agent().frame_output.clone();
         self.niri.layout.with_windows_mut(|mapped, output| {
@@ -310,7 +410,22 @@ impl State {
         });
     }
 
-    pub(super) fn agent_snapshot(&mut self, window_id: u64) -> Option<Snapshot> {
+    pub(super) fn agent_snapshot(&mut self, subject: &Subject) -> Option<Snapshot> {
+        let window_id = match subject {
+            Subject::Window(id) => *id,
+            Subject::Output(output) => {
+                let scale = output.current_scale().fractional_scale();
+                let rendered = self.agent_render_output(output, scale).ok();
+                return Some(Snapshot {
+                    image: rendered.map(|rendered| (rendered.area.size, rendered.pixels)),
+                    scale,
+                    popups: Vec::new(),
+                    windows: self.agent_window_ids(),
+                    title: None,
+                });
+            }
+        };
+
         let image = self
             .agent_render(window_id, true, None)
             .ok()
@@ -328,7 +443,8 @@ impl State {
 
     fn agent_receipt(
         &mut self,
-        window_id: u64,
+        subject: &Subject,
+        user: bool,
         before: Option<Snapshot>,
         settled: bool,
         elapsed: Duration,
@@ -343,7 +459,7 @@ impl State {
             windows_opened: Vec::new(),
             windows_closed: Vec::new(),
             title: None,
-            focus: self.agent_focus_kind(window_id),
+            focus: self.agent_focus_kind(subject, user),
         };
 
         let Some(before) = before else {
@@ -361,7 +477,7 @@ impl State {
             .filter_map(|id| self.agent_window_info(id))
             .collect();
 
-        let Some(mut after) = self.agent_snapshot(window_id) else {
+        let Some(mut after) = self.agent_snapshot(subject) else {
             return (receipt, None);
         };
 
@@ -435,11 +551,32 @@ impl State {
         })
     }
 
-    fn agent_focus_kind(&mut self, window_id: u64) -> AgentFocus {
-        let Ok(mapped) = self.agent_mapped(window_id) else {
+    fn agent_focus_kind(&mut self, subject: &Subject, user: bool) -> AgentFocus {
+        let toplevel = match subject {
+            Subject::Window(id) => self
+                .agent_mapped(*id)
+                .ok()
+                .map(|mapped| mapped.toplevel().wl_surface().clone()),
+            Subject::Output(_) => None,
+        };
+        if user {
+            // As below, but niri's own state tells about the grab.
+            let grab = self.niri.popup_grab.as_ref();
+            if grab
+                .is_some_and(|grab| grab.has_keyboard_grab && Some(&grab.root) == toplevel.as_ref())
+            {
+                return AgentFocus::Popup;
+            }
+            let focus = self.niri.seat.get_keyboard().unwrap().current_focus();
+            return match (focus, toplevel) {
+                (None, _) => AgentFocus::None,
+                (Some(focus), Some(toplevel)) => focus_kind(&focus, &toplevel),
+                (Some(_), None) => AgentFocus::Other,
+            };
+        }
+        let Some(toplevel) = toplevel else {
             return AgentFocus::Other;
         };
-        let toplevel = mapped.toplevel().wl_surface().clone();
 
         // A popup grab moves the focus to the popup only on the next key.
         if self.agent_popup_grab_on(&toplevel) {
@@ -456,14 +593,18 @@ impl State {
             focus = toplevel.clone();
         }
 
-        if focus == toplevel {
-            AgentFocus::Window
-        } else if PopupManager::popups_for_surface(&toplevel).any(|(p, _)| p.wl_surface() == &focus)
-        {
-            AgentFocus::Popup
-        } else {
-            AgentFocus::Other
-        }
+        focus_kind(&focus, &toplevel)
+    }
+}
+
+/// How a focused surface relates to the target window.
+fn focus_kind(focus: &WlSurface, toplevel: &WlSurface) -> AgentFocus {
+    if focus == toplevel {
+        AgentFocus::Window
+    } else if PopupManager::popups_for_surface(toplevel).any(|(p, _)| p.wl_surface() == focus) {
+        AgentFocus::Popup
+    } else {
+        AgentFocus::Other
     }
 }
 

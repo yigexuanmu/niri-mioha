@@ -1,5 +1,6 @@
 use proptest::prelude::*;
 use proptest_derive::Arbitrary;
+use smithay::output::{Mode, PhysicalProperties, Subpixel};
 
 use super::*;
 
@@ -15,6 +16,7 @@ fn create_thumbnail() -> Thumbnail {
         config: niri_config::MruPreviews::default(),
         open_animation: None,
         move_animation: None,
+        window_closed: false,
         title_texture: Default::default(),
         background: RefCell::new(FocusRing::new(Default::default())),
         border: RefCell::new(FocusRing::new(Default::default())),
@@ -35,6 +37,60 @@ fn remove_last_window_out_of_two() {
     };
 
     check_ops(&mut mru, &ops);
+}
+
+#[test]
+fn window_closing_during_fade_out_leaves_the_others_in_place() {
+    let output = Output::new(
+        String::from("output"),
+        PhysicalProperties {
+            size: Size::from((1280, 720)),
+            subpixel: Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+            serial_number: String::new(),
+        },
+    );
+    let mode = Mode {
+        size: Size::from((1280, 720)),
+        refresh: 60000,
+    };
+    output.change_current_state(Some(mode), None, None, None);
+
+    let mut config = Config::default();
+    config.recent_windows.open_delay_ms = 0;
+    let thumbnails: Vec<_> = (0..3).map(|_| create_thumbnail()).collect();
+    let ids: Vec<_> = thumbnails.iter().map(|t| t.id).collect();
+    let clock = thumbnails[0].clock.clone();
+    let mru = WindowMru {
+        thumbnails,
+        current_id: Some(ids[1]),
+        scope: MruScope::All,
+        app_id_filter: None,
+    };
+    let mut ui = WindowMruUi::new(Rc::new(RefCell::new(config)));
+    ui.open(clock, mru, output);
+    ui.close(MruCloseRequest::Confirm);
+
+    let shown = |ui: &mut WindowMruUi| {
+        ui.advance_animations();
+        let UiState::Closing { inner, .. } = &ui.state else {
+            panic!("the UI must be fading out");
+        };
+        let shown: Vec<_> = inner
+            .thumbnails_in_view_render()
+            .map(|(thumbnail, geo)| (thumbnail.id, geo))
+            .collect();
+        (shown, inner.wmru.current_id)
+    };
+    let (mut expected, current_id) = shown(&mut ui);
+    assert_eq!(expected.len(), 3);
+
+    for id in ids {
+        ui.remove_window(id);
+        expected.retain(|(other, _)| *other != id);
+        assert_eq!(shown(&mut ui), (expected.clone(), current_id));
+    }
 }
 
 fn arbitrary_scope() -> impl Strategy<Value = MruScope> {

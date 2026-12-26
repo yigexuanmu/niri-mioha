@@ -1,6 +1,9 @@
+use std::ffi::OsString;
 use std::io::{BufRead as _, ErrorKind, Read as _, Write};
 use std::iter::Peekable;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{env, slice};
 
 use anyhow::{anyhow, bail, Context};
@@ -14,8 +17,15 @@ use niri_ipc::{
 };
 use serde_json::json;
 
-use crate::cli::Msg;
+use crate::cli::{AgentCommand, Msg};
 use crate::utils::version;
+
+/// Text printed by `niri msg agent guide`.
+const AGENT_GUIDE: &str = include_str!("../../resources/agent/guide.txt");
+/// Python script behind `niri msg agent ui`.
+const AGENT_UI: &str = include_str!("../../resources/agent/ui.py");
+/// Python script behind `niri msg agent firefox`.
+const AGENT_FIREFOX: &str = include_str!("../../resources/agent/firefox.py");
 
 pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Result<()> {
     // Shells that niri didn't start, like a coding agent's, don't have NIRI_SOCKET, and long-lived
@@ -61,7 +71,12 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
         Msg::Casts => Request::Casts,
-        Msg::Agent { action, image, .. } => Request::Agent(prepare_agent_action(action, image)?),
+        Msg::Agent { command, image, .. } => match command {
+            AgentCommand::Guide => return print_agent_guide(),
+            AgentCommand::Ui { args } => return run_agent_script(AGENT_UI, args),
+            AgentCommand::Firefox { args } => return run_agent_script(AGENT_FIREFOX, args),
+            AgentCommand::Action(action) => Request::Agent(prepare_agent_action(action, image)?),
+        },
         Msg::RawRequest => {
             let mut buf = Vec::new();
             let mut stdin = std::io::stdin().lock();
@@ -406,16 +421,17 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
             }
             Response::AgentCapture(capture) => {
                 if let Msg::Agent {
-                    action:
-                        AgentAction::Capture {
+                    command:
+                        AgentCommand::Action(AgentAction::Capture {
                             id,
+                            output,
                             path: Some(path),
                             ..
-                        },
+                        }),
                     ..
                 } = &msg
                 {
-                    return write_agent_capture(*id, path, &capture);
+                    return write_agent_capture(*id, output.clone(), path, &capture);
                 }
 
                 if json {
@@ -893,6 +909,7 @@ fn print_cast(cast: &Cast) {
         CastKind::PipeWire => "PipeWire",
         CastKind::WlrScreencopy => "wlr-screencopy",
         CastKind::ExtImageCopyCapture => "ext-image-copy-capture",
+        CastKind::ExtImageCopyCaptureCursor => "ext-image-copy-capture (cursor)",
     };
     println!("  Kind: {kind}");
 
@@ -945,9 +962,83 @@ fn ensure_absolute_path(path: &mut String) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
     use insta::assert_snapshot;
 
     use super::*;
+    use crate::cli::Cli;
+
+    /// Runs a test that builds the whole CLI, which overflows the small stack of test threads in
+    /// debug builds.
+    fn with_big_stack(test: fn()) {
+        let thread = std::thread::Builder::new().stack_size(16 * 1024 * 1024);
+        thread.spawn(test).unwrap().join().unwrap();
+    }
+
+    /// The commands in the guide: indented lines, with a remark after two or more spaces.
+    fn guide_commands() -> Vec<String> {
+        let text = AGENT_GUIDE.replace("\\\n   ", "");
+        let lines = text.lines().filter_map(|line| line.strip_prefix("  "));
+        let lines = lines.filter(|line| !line.starts_with(' '));
+        lines
+            .filter_map(|line| Some(&line[line.find("niri msg ")?..]))
+            .map(|line| line.split("  ").next().unwrap())
+            .map(|line| line.trim_end_matches(" &&").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn agent_guide_commands_parse() {
+        with_big_stack(|| {
+            let commands = guide_commands();
+            assert!(commands.len() > 20, "found only {commands:?}");
+            for command in commands {
+                if let Err(err) = Cli::try_parse_from(command.split_whitespace()) {
+                    panic!("the guide has a command that doesn't parse: {command}\n{err}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn agent_guide_fits_terminal() {
+        for line in AGENT_GUIDE.lines() {
+            assert!(line.chars().count() <= 80, "too long: {line}");
+        }
+    }
+
+    #[test]
+    fn agent_script_args_pass_through() {
+        with_big_stack(check_script_args_pass_through);
+    }
+
+    fn check_script_args_pass_through() {
+        let args = ["--id", "7", "--json", "--find", "a b", "--help"];
+        for name in ["ui", "firefox"] {
+            let cli = Cli::try_parse_from(["niri", "msg", "agent", name].iter().chain(&args));
+            let Some(crate::cli::Sub::Msg { msg, json, .. }) = cli.unwrap().subcommand else {
+                panic!("expected msg");
+            };
+            assert!(!json);
+            let Msg::Agent { command, .. } = msg else {
+                panic!("expected agent");
+            };
+            let (AgentCommand::Ui { args: got } | AgentCommand::Firefox { args: got }) = command
+            else {
+                panic!("expected a script");
+            };
+            assert_eq!(got, args);
+        }
+    }
+
+    #[test]
+    fn agent_guide_notes_other_versions() {
+        assert_eq!(agent_guide_note(Some("1"), "1"), None);
+        let note = agent_guide_note(Some("1"), "2").unwrap();
+        assert!(note.contains("logging out"));
+        let note = agent_guide_note(None, "2").unwrap();
+        assert!(note.contains("Can't reach"));
+    }
 
     #[test]
     fn test_fmt_rounded() {
@@ -964,11 +1055,15 @@ mod tests {
 /// Where a capture written with `agent capture --path` sits in its window, saved next to the PNG.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AgentCaptureInfo {
-    id: u64,
+    /// The window, or else the output, in the image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
     path: PathBuf,
     width: u32,
     height: u32,
-    /// Window coordinates of the image's top-left corner.
+    /// Window or output coordinates of the image's top-left corner.
     origin: (f64, f64),
     /// Image pixels per logical pixel.
     scale: f64,
@@ -980,7 +1075,12 @@ fn agent_capture_info_path(image: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn write_agent_capture(id: u64, path: &Path, capture: &AgentCapture) -> anyhow::Result<()> {
+fn write_agent_capture(
+    id: Option<u64>,
+    output: Option<String>,
+    path: &Path,
+    capture: &AgentCapture,
+) -> anyhow::Result<()> {
     let png = base64::engine::general_purpose::STANDARD
         .decode(&capture.png_base64)
         .context("error decoding capture response")?;
@@ -997,6 +1097,7 @@ fn write_agent_capture(id: u64, path: &Path, capture: &AgentCapture) -> anyhow::
 
     let info = AgentCaptureInfo {
         id,
+        output,
         path: std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
         width,
         height,
@@ -1009,6 +1110,55 @@ fn write_agent_capture(id: u64, path: &Path, capture: &AgentCapture) -> anyhow::
 
     println!("{json}");
     Ok(())
+}
+
+/// Prints the guide, with a note on top if it may not apply right now.
+fn print_agent_guide() -> anyhow::Result<()> {
+    let compositor_version = Socket::connect()
+        .and_then(|mut socket| socket.send(Request::Version))
+        .ok()
+        .and_then(|reply| match reply {
+            Ok(Response::Version(version)) => Some(version),
+            _ => None,
+        });
+
+    // Default SIGPIPE so that our prints don't panic on stdout closing.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
+    if let Some(note) = agent_guide_note(compositor_version.as_deref(), &version()) {
+        println!("{note}\n");
+    }
+    print!("{AGENT_GUIDE}");
+    Ok(())
+}
+
+/// What to know about the running niri before following the guide.
+fn agent_guide_note(compositor_version: Option<&str>, cli_version: &str) -> Option<String> {
+    match compositor_version {
+        None => Some(String::from(
+            "NOTE: Can't reach a running niri, so these commands don't work right now.",
+        )),
+        Some(running) if running != cli_version => Some(format!(
+            "NOTE: The running niri is {running}, this guide is for {cli_version}.\n\
+             What's new in it works after logging out and back in."
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Replaces this process with one of the Python scripts that niri carries.
+fn run_agent_script(script: &str, args: &[OsString]) -> anyhow::Result<()> {
+    let niri = env::current_exe().context("error getting the path of the niri binary")?;
+
+    // -P: a program in the working directory shouldn't be able to stand in for Python's modules.
+    let err = Command::new("python3")
+        .args(["-P", "-c", script])
+        .args(args)
+        .env("NIRI", niri)
+        .exec();
+    Err(err).context("error running python3, which this command needs")
 }
 
 /// Resolves the CLI conveniences of an agent action before sending it.
@@ -1038,17 +1188,23 @@ fn prepare_agent_action(
     let info: AgentCaptureInfo =
         serde_json::from_slice(&info).with_context(|| format!("error parsing {info_path:?}"))?;
 
-    let (id, x, y) = match &mut action {
-        AgentAction::Move { id, x, y }
-        | AgentAction::Click { id, x, y, .. }
-        | AgentAction::Button { id, x, y, .. }
-        | AgentAction::Scroll { id, x, y, .. } => (id, x, y),
+    let (target, x, y) = match &mut action {
+        AgentAction::Move { target, x, y }
+        | AgentAction::Click { target, x, y, .. }
+        | AgentAction::Button { target, x, y, .. }
+        | AgentAction::Scroll { target, x, y, .. } => (target, x, y),
         _ => bail!("--image only applies to move, click, button and scroll"),
     };
-    if *id != info.id {
+    if target.id != info.id || target.output != info.output {
+        let name = |id: Option<u64>, output: &Option<String>| match (id, output) {
+            (Some(id), _) => format!("window {id}"),
+            (None, Some(output)) => format!("output {output}"),
+            (None, None) => String::from("anything"),
+        };
         bail!(
-            "{image:?} is a capture of window {}, not window {id}",
-            info.id
+            "{image:?} is a capture of {}, not {}",
+            name(info.id, &info.output),
+            name(target.id, &target.output),
         );
     }
 

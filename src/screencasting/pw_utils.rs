@@ -398,7 +398,6 @@ impl PipeWire {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn start_cast(
         &self,
         gbm: Option<(GbmDevice<DeviceFd>, FormatSet)>,
@@ -483,7 +482,14 @@ impl PipeWire {
                                     debug!("delivering node id {id}");
 
                                     let _span = tracy_client::span!("delivering PipeWire node id");
-                                    if let Err(err) = node_sink.deliver(id) {
+                                    // The serial is required, so defaults to 0, following the
+                                    // Mutter implementation.
+                                    let serial = stream
+                                        .properties()
+                                        .get("object.serial")
+                                        .and_then(|s| s.parse().ok())
+                                        .unwrap_or(0);
+                                    if let Err(err) = node_sink.deliver(id, serial) {
                                         warn!("error delivering PipeWire node id: {err:?}");
                                         stop_cast();
                                     }
@@ -1197,7 +1203,6 @@ impl Cast {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn dequeue_buffer_and_render(
         &mut self,
         renderer: &mut GlesRenderer,

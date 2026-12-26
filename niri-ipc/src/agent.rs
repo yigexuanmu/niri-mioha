@@ -1,29 +1,62 @@
-//! Types for driving the agent seat.
+//! Types for driving apps from a program: the agent seat, and the user's own mouse and keyboard.
 //!
-//! The agent seat is a second `wl_seat` that niri creates on demand for automation. It has its
-//! own pointer, keyboard focus and clipboard, so a program can click and type into a window while
-//! the user keeps working on another one.
+//! The agent seat is a second `wl_seat` that niri creates for automation. It has its own pointer,
+//! keyboard focus and clipboard, so a program can click and type into a window while the user keeps
+//! working on another one.
 //!
-//! Every action targets a window by id. Points are in logical pixels relative to the top-left
-//! corner of the window geometry (the same corner that [`AgentCapture`] reports its origin
-//! against), so they don't depend on where the window currently is on screen, or whether it's
-//! visible at all.
+//! Some apps can't be reached that way: those that only handle one seat, and X11 apps, which share
+//! one pointer and focus in Xwayland. For them, actions can go through the user's own pointer and
+//! keyboard instead, see [`AgentTarget::user`].
+//!
+//! Actions target a window by id. Points are in logical pixels relative to the top-left corner of
+//! the window geometry (the same corner that [`AgentCapture`] reports its origin against), so they
+//! don't depend on where the window currently is on screen, or whether it's visible at all.
 
 use serde::{Deserialize, Serialize};
 
-/// Action for the agent seat.
+/// What an agent action acts on, and with whose input devices.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct AgentTarget {
+    /// Id of the window.
+    #[cfg_attr(feature = "clap", arg(long, required_unless_present_any = ["output", "user"]))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Name of an output to act on instead of a window: panels, launchers and everything else
+    /// that is on screen. Points are relative to the output's top-left corner.
+    #[cfg_attr(feature = "clap", arg(long, conflicts_with = "id", requires = "user"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Use your own mouse and keyboard instead of the agent seat.
+    ///
+    /// This moves your cursor and your focus: niri brings the window into view and focuses it
+    /// first. It works with every app, including the ones that only handle one seat and X11 apps
+    /// like Wine games. Keys can trigger niri's binds. niri waits until you've stopped using the
+    /// mouse and keyboard, and stops the action as soon as you use them again.
+    #[cfg_attr(feature = "clap", arg(long))]
+    #[serde(default)]
+    pub user: bool,
+}
+
+/// Action for driving apps.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "clap", derive(clap::Subcommand))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum AgentAction {
-    /// Capture a window as a PNG image.
+    /// Capture a window or an output as a PNG image.
     ///
     /// Unlike the screenshot actions, this doesn't touch the clipboard, doesn't save anything to
     /// disk and doesn't show a notification.
     Capture {
         /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        #[cfg_attr(feature = "clap", arg(long, required_unless_present = "output"))]
+        #[serde(default)]
+        id: Option<u64>,
+        /// Name of an output to capture instead of a window, for example `eDP-1`.
+        #[cfg_attr(feature = "clap", arg(long, conflicts_with = "id"))]
+        #[serde(default)]
+        output: Option<String>,
         /// Render smaller so that the image's longer side is at most this many pixels.
         #[cfg_attr(feature = "clap", arg(long))]
         #[serde(default)]
@@ -36,24 +69,30 @@ pub enum AgentAction {
         #[serde(skip)]
         path: Option<std::path::PathBuf>,
     },
-    /// Move the agent pointer to a point in a window.
+    /// Move the pointer to a point in a window.
     Move {
-        /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
         /// X coordinate, in logical pixels from the left edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         x: f64,
         /// Y coordinate, in logical pixels from the top edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         y: f64,
     },
     /// Click at a point in a window.
     Click {
-        /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
         /// X coordinate, in logical pixels from the left edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         x: f64,
         /// Y coordinate, in logical pixels from the top edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         y: f64,
         /// Mouse button to click.
         #[cfg_attr(feature = "clap", arg(long, value_enum, default_value_t = AgentButton::Left))]
@@ -63,15 +102,24 @@ pub enum AgentAction {
         #[cfg_attr(feature = "clap", arg(long, default_value_t = 1))]
         #[serde(default = "default_click_count")]
         count: u8,
+        /// How long to hold the button, in milliseconds.
+        ///
+        /// Games often read the state of the buttons once per frame, and miss shorter clicks.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = default_hold()))]
+        #[serde(default = "default_hold")]
+        hold: u64,
     },
     /// Press or release a mouse button at a point in a window, for dragging.
     Button {
-        /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
         /// X coordinate, in logical pixels from the left edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         x: f64,
         /// Y coordinate, in logical pixels from the top edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         y: f64,
         /// Mouse button.
         #[cfg_attr(feature = "clap", arg(long, value_enum, default_value_t = AgentButton::Left))]
@@ -83,42 +131,79 @@ pub enum AgentAction {
     },
     /// Scroll at a point in a window.
     Scroll {
-        /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
         /// X coordinate, in logical pixels from the left edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         x: f64,
         /// Y coordinate, in logical pixels from the top edge of the window.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         y: f64,
         /// Horizontal scroll amount in logical pixels, positive scrolls right.
-        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.))]
+        #[cfg_attr(
+            feature = "clap",
+            arg(long, default_value_t = 0., allow_negative_numbers = true)
+        )]
         #[serde(default)]
         dx: f64,
         /// Vertical scroll amount in logical pixels, positive scrolls down.
-        #[cfg_attr(feature = "clap", arg(long, default_value_t = 0.))]
+        #[cfg_attr(
+            feature = "clap",
+            arg(long, default_value_t = 0., allow_negative_numbers = true)
+        )]
         #[serde(default)]
+        dy: f64,
+    },
+    /// Move the pointer by a distance, for turning the camera in games.
+    ///
+    /// Games that steer the camera with the mouse lock the pointer in place and read how far the
+    /// mouse moved; this is the only motion they see. The pointer has to be in the window already.
+    MoveBy {
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
+        /// Horizontal distance, positive moves right.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
+        dx: f64,
+        /// Vertical distance, positive moves down.
+        #[cfg_attr(feature = "clap", arg(allow_negative_numbers = true))]
         dy: f64,
     },
     /// Press a key combination in a window, for example `ctrl+shift+t` or `Return`.
     ///
     /// Key names are xkb keysym names; modifiers are `ctrl`, `shift`, `alt` and `super`.
     Key {
-        /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
         /// Key combination.
         keys: String,
+        /// How long to hold the keys, in milliseconds, for example to walk in a game.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = default_hold()))]
+        #[serde(default = "default_hold")]
+        hold: u64,
     },
     /// Launch an app for the agent seat and wait for its first window.
     ///
     /// The app connects through the agent's own Wayland socket: it sees only the agent seat, so
     /// apps that handle a single seat (Chromium, Electron, kitty) work too, and it runs with the
-    /// same restrictions as sandboxed apps. Its windows match the `is-agent=true` window rule and
-    /// never take your focus.
+    /// same restrictions as sandboxed apps. X11 apps, like Wine and Proton games, get an Xwayland
+    /// of their own that sees only the agent seat too. The app's windows match the `is-agent=true`
+    /// window rule and never take your focus.
     ///
     /// Apps that hand off to an already running instance (most browsers with the same profile)
     /// open their window in that instance instead; give them a separate profile.
     Launch {
+        /// How long to wait for the first window, in seconds.
+        ///
+        /// Games can take long: Proton sets up its prefix first.
+        #[cfg_attr(feature = "clap", arg(long, default_value_t = default_launch_timeout()))]
+        #[serde(default = "default_launch_timeout")]
+        timeout: u64,
         /// Command to run.
         #[cfg_attr(feature = "clap", arg(last = true, required = true))]
         command: Vec<String>,
@@ -137,9 +222,10 @@ pub enum AgentAction {
     ///
     /// Any Unicode text works, independent of the keyboard layout and without an input method.
     Type {
-        /// Id of the window.
-        #[cfg_attr(feature = "clap", arg(long))]
-        id: u64,
+        /// What to act on.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        #[serde(flatten)]
+        target: AgentTarget,
         /// Text to type, or `-` to read it from stdin.
         text: String,
     },
@@ -149,7 +235,15 @@ fn default_click_count() -> u8 {
     1
 }
 
-/// Mouse button for the agent pointer.
+fn default_hold() -> u64 {
+    50
+}
+
+fn default_launch_timeout() -> u64 {
+    30
+}
+
+/// Mouse button.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -210,7 +304,8 @@ pub struct AgentReceipt {
     pub windows_closed: Vec<u64>,
     /// New title of the window, if it changed.
     pub title: Option<String>,
-    /// Where the agent keyboard focus is after the action.
+    /// Where the keyboard focus is after the action: the agent's, or yours for actions with your
+    /// own keyboard.
     pub focus: AgentFocus,
 }
 
@@ -262,17 +357,17 @@ pub struct AgentWindow {
     pub parent_id: Option<u64>,
 }
 
-/// Agent keyboard focus.
+/// Keyboard focus after an action.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentFocus {
-    /// No surface has the agent keyboard focus.
+    /// No surface has the keyboard focus.
     None,
-    /// The target window has the agent keyboard focus.
+    /// The target window has the keyboard focus.
     Window,
-    /// A popup of the target window has the agent keyboard focus, for example an open menu.
+    /// A popup of the target window has the keyboard focus, for example an open menu.
     Popup,
-    /// Some other surface has the agent keyboard focus.
+    /// Some other surface has the keyboard focus.
     Other,
 }

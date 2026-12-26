@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebases the fork's Smithay patch (SeatState::new_wl_seat_with_filter, for the agent seat) onto the
+# Rebases the fork's Smithay patches (seat global filter and cross-seat text input, for the agent seat) onto the
 # Smithay rev that niri pins, pushes it to the Smithay fork, and points Cargo.toml's [patch] at it.
 #
 # Run it from the niri checkout after merging upstream. If the patch conflicts, the rebase stops in
@@ -29,14 +29,15 @@ cd "$SMITHAY_DIR"
 git fetch --quiet origin
 git fetch --quiet fork
 
-if [ "$(git rev-parse "$current^")" = "$(git rev-parse "$base")" ]; then
+# The patch is the commits on top of whatever upstream Smithay commit it was based on.
+old_base=$(git merge-base "$current" origin/HEAD)
+if [ "$old_base" = "$(git rev-parse "$base")" ]; then
     echo "Smithay patch $current is already on top of $base."
     exit 0
 fi
 
-# The patch is the single commit on top of whatever it was based on.
 git checkout --quiet -B seat-global-filter "$current"
-git rebase --onto "$base" "$current^" seat-global-filter
+git rebase --onto "$base" "$old_base" seat-global-filter
 new=$(git rev-parse HEAD)
 
 # One branch per base, so that the commits older niri revisions pin stay reachable.

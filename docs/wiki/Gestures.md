@@ -16,11 +16,16 @@ You can customize the look of the window insertion preview in the [`insert-hint`
 
 <sup>Since: 25.01</sup> Right click while moving to toggle between floating and tiling layout to put the window into.
 
+If you disconnect the monitor that you're dragging a window over, you keep dragging it on a remaining monitor.
+Without a remaining monitor, the window drops right there, so it's in that place when you connect a monitor again.
+
 #### Interactive Resize
 
 <sup>Since: 0.1.6</sup>
 
 You can resize windows by holding <kbd>Mod</kbd> and the right mouse button.
+
+If a monitor disconnects while you're resizing a window, the resize ends as if you released the button.
 
 #### Reset Window Height
 

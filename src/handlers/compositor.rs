@@ -58,9 +58,6 @@ impl CompositorHandler for State {
         let _span = trace_span!("commit", surface = %surface.id()).entered();
         trace!("commit");
 
-        #[cfg(feature = "agent")]
-        self.agent_on_commit(surface);
-
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
 
@@ -73,6 +70,9 @@ impl CompositorHandler for State {
         self.niri
             .root_surface
             .insert(surface.clone(), root_surface.clone());
+
+        #[cfg(feature = "agent")]
+        self.agent_on_commit(surface);
 
         if is_sync_subsurface(surface) {
             return;
@@ -440,6 +440,14 @@ impl CompositorHandler for State {
                 .window_mru_ui
                 .update_window(&self.niri.layout, mapped.id());
             self.niri.layout.update_window(&window, None);
+
+            // We may have an unmap snapshot stored if a toplevel destroyed a subsurface before.
+            // A mapped desync subsurface commit indicates that the toplevel is not unmapping yet.
+            // Clear the unmap snapshot to release the wl_buffers stored in it.
+            if is_mapped(surface) {
+                self.niri.layout.clear_unmap_snapshot(&window);
+            }
+
             if let Some(output) = output {
                 if !skip_redraw {
                     self.niri.queue_redraw(&output);
