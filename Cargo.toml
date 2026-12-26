@@ -44,6 +44,9 @@ default-features = false
 # version = "0.1.0"
 git = "https://github.com/Smithay/smithay.git"
 rev = "ac5991ed2ac4280bf2af99003f21279dc7a9275f"
+# Only drm_scanner is used; the default "display-info" feature pulls in
+# libdisplay-info 0.3 which rejects the system library 0.4.0.
+default-features = false
 # path = "../smithay/smithay-drm-extras"
 
 [package]
