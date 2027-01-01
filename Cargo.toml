@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "26.4.0"
+version = "26.12.0"
 description = "A scrollable-tiling Wayland compositor"
 authors = ["Ivan Molodetskikh <yalterz@gmail.com>"]
 license = "GPL-3.0-or-later"
@@ -28,7 +28,7 @@ anyhow = "1.0.104"
 bitflags = "2.13"
 clap = { version = "4.6.6", features = ["derive"] }
 insta = "1.48.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.151"
 tracing = { version = "0.1.44", features = ["max_level_trace", "release_max_level_debug"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -37,13 +37,13 @@ tracy-client = { version = "0.18.5", default-features = false }
 [workspace.dependencies.smithay]
 # version = "0.4.1"
 git = "https://github.com/Smithay/smithay.git"
-rev = "ac5991ed2ac4280bf2af99003f21279dc7a9275f"
+rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
 # version = "0.1.0"
 git = "https://github.com/Smithay/smithay.git"
-rev = "ac5991ed2ac4280bf2af99003f21279dc7a9275f"
+rev = "907cdaa774f9d7d62a2767a4de98bd4c6780df12"
 # Only drm_scanner is used; the default "display-info" feature pulls in
 # libdisplay-info 0.3 which rejects the system library 0.4.0.
 default-features = false
@@ -90,8 +90,8 @@ keyframe = { version = "1.1.1", default-features = false }
 libc = "0.2.189"
 libdisplay-info = "0.4.0"
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
-niri-config = { version = "26.4.0", path = "niri-config" }
-niri-ipc = { version = "26.4.0", path = "niri-ipc", features = ["clap"] }
+niri-config = { version = "26.12.0", path = "niri-config" }
+niri-ipc = { version = "26.12.0", path = "niri-ipc", features = ["clap"] }
 ordered-float = "5"
 pango = { version = "0.21.5", features = ["v1_44"] }
 pangocairo = "0.21.5"
@@ -182,7 +182,7 @@ similar.opt-level = 3
 png.opt-level = 3
 
 [package.metadata.generate-rpm]
-version = "26.04"
+version = "26.12"
 assets = [
     { source = "target/release/niri", dest = "/usr/bin/", mode = "755" },
     { source = "resources/niri-session", dest = "/usr/bin/", mode = "755" },
@@ -215,5 +215,5 @@ assets = [
 # Fork-only: Smithay with SeatState::new_wl_seat_with_filter() for the agent seat. When upstream
 # bumps the Smithay rev above, run resources/agent/rebase-smithay.sh to rebase the patches onto it.
 [patch."https://github.com/Smithay/smithay.git"]
-smithay = { git = "https://github.com/SHORiN-KiWATA/smithay.git", rev = "39198da06f5ef075a9e19be2304d7ad65612335c" }
-smithay-drm-extras = { git = "https://github.com/SHORiN-KiWATA/smithay.git", rev = "39198da06f5ef075a9e19be2304d7ad65612335c" }
+smithay = { git = "https://github.com/SHORiN-KiWATA/smithay.git", rev = "9a830ae2287f6c609388a8f304f9879a7922750f" }
+smithay-drm-extras = { git = "https://github.com/SHORiN-KiWATA/smithay.git", rev = "9a830ae2287f6c609388a8f304f9879a7922750f" }
