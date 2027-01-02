@@ -173,6 +173,6 @@ git merge shorin/main        # SHORiN 分支
 
 - 官方 niri：[niri-wm/niri](https://github.com/niri-wm/niri)
 - SHORiN 分支：[SHORiN-KiWATA/niri](https://github.com/SHORiN-KiWATA/niri)
-- 鼠标特效参考实现：[CialloKing/ba-click-fx-desktop](https://https://github.com/CialloKing/ba-click-fx-desktop)
+- 鼠标特效参考实现：[CialloKing/ba-click-fx-desktop](https://github.com/CialloKing/ba-click-fx-desktop)
 - 旧分支（液态玻璃实验室版，已停止维护，代码已不在此仓库）：
   [yigexuanmu/Niri-glass](https://github.com/yigexuanmu/Niri-glass)
